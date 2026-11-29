@@ -29,7 +29,8 @@ MODEL_ID = os.environ.get("QWEN_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoic
 HOST = os.environ.get("QWEN_TTS_HOST", "127.0.0.1")  # 0.0.0.0 inside Docker; the host port stays on 127.0.0.1
 PORT = int(os.environ.get("QWEN_TTS_PORT", "8813"))
 CHUNK_CHARS = 350  # long replies are split at sentence ends and synthesized as one batch
-BATCH = 4
+BATCH = 2  # peak GPU memory grows with the batch; 2 keeps the server under ~6 GB
+RETRIES = 6  # on CUDA OOM, wait for another GPU user to shrink and retry one chunk at a time
 GAP_SECONDS = 0.25
 
 # Another GPU user (Ollama, say) can hold nearly all memory for a while; wait until the model fits.
@@ -75,6 +76,40 @@ def language(text):
     return "Russian" if cyrillic > latin else "English"
 
 
+def generate(batch, speaker, instructions):
+    kwargs = {"instruct": [instructions] * len(batch)} if instructions else {}
+    return model.generate_custom_voice(
+        text=batch, language=[language(p) for p in batch], speaker=[speaker] * len(batch), **kwargs
+    )
+
+
+def synthesize(batch, speaker, instructions):
+    """Generate a batch; on CUDA OOM (another program grabbed the GPU) retry chunk by chunk, waiting between tries."""
+    try:
+        return generate(batch, speaker, instructions)
+    except torch.OutOfMemoryError:
+        torch.cuda.empty_cache()
+    wavs, sr = [], 24000
+    for piece in batch:
+        for attempt in range(RETRIES):
+            try:
+                out, sr = generate([piece], speaker, instructions)
+                wavs += out
+                break
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                print(f"CUDA OOM, retry {attempt + 1}/{RETRIES}", flush=True)
+                time.sleep(10)
+        else:
+            raise HTTPException(503, "GPU memory is taken by another program; try again later")
+    return wavs, sr
+
+
+# Warm up with a full-size batch: PyTorch keeps the peak working memory reserved afterwards,
+# so another GPU user that loads later cannot squeeze the server out of memory mid-reply.
+generate(["Warm up, this sentence only reserves memory." * (CHUNK_CHARS // 45)] * BATCH, SPEAKERS["ryan"], None)
+
+
 @app.get("/v1/models")
 def models():
     return {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}], "speakers": sorted(SPEAKERS.values())}
@@ -92,15 +127,10 @@ def speech(req: Speech):
     audio, sr = [], 24000
     with LOCK:
         for i in range(0, len(pieces), BATCH):
-            batch = pieces[i:i + BATCH]
-            kwargs = {"instruct": [req.instructions] * len(batch)} if req.instructions else {}
-            wavs, sr = model.generate_custom_voice(
-                text=batch, language=[language(p) for p in batch], speaker=[speaker] * len(batch), **kwargs
-            )
+            wavs, sr = synthesize(pieces[i:i + BATCH], speaker, req.instructions)
             for wav in wavs:
                 audio.append(np.asarray(wav, dtype=np.float32))
                 audio.append(np.zeros(int(sr * GAP_SECONDS), dtype=np.float32))
-        torch.cuda.empty_cache()  # give batch memory back to other GPU users
     wav_bytes = io.BytesIO()
     sf.write(wav_bytes, np.concatenate(audio), sr, format="WAV")
     data, media = wav_bytes.getvalue(), "audio/wav"
