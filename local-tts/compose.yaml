@@ -1,0 +1,22 @@
+# Qwen3-TTS for the t3-voice skill: OpenAI-compatible /v1/audio/speech on 127.0.0.1:8813.
+#   docker compose up -d --build     start (and on every boot, via restart policy)
+#   docker compose logs -f           watch model loading / requests
+services:
+  qwen-tts:
+    build: .
+    image: t3-voice-tts:latest
+    container_name: t3-voice-tts
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8813:8813"
+    volumes:
+      - ./hf:/data/hf
+    environment:
+      - QWEN_TTS_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

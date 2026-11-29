@@ -5,12 +5,16 @@ Reads the reply text from stdin (or, with --last, the previous reply from this
 Claude Code session's transcript), reads it aloud and prints a small HTML player
 to stdout for the html_render tool.
 
-Voices, in order of preference:
-1. A ChatGPT Read Aloud voice from the local arbor-tts service
-   (github.com/iliyasone/arbor-chatgpt-voice). When it fails, the script asks a
-   T3 webhook (URL in ~/.config/t3-voice/repair-webhook) to start a thread that
-   repairs it, at most once per REPAIR_COOLDOWN.
-2. The free Google Translate voice.
+Voices, tried in the order named by T3_VOICE_ENGINES or ~/.config/t3-voice/engines
+(default: "chatgpt"), then Google as the last resort:
+- chatgpt: a ChatGPT Read Aloud voice from the local arbor-tts service
+  (github.com/iliyasone/arbor-chatgpt-voice). When it fails, the script asks a
+  T3 webhook (URL in ~/.config/t3-voice/repair-webhook) to start a thread that
+  repairs it, at most once per REPAIR_COOLDOWN.
+- local: a model running on this machine behind an OpenAI-compatible
+  /v1/audio/speech endpoint, by default Qwen3-TTS through the mlx-audio server
+  on Apple Silicon. No account, no network.
+- The free Google Translate voice.
 
 The audio is stored as an MP3 behind an 8-byte PNG signature with a .png name:
 html_render only inlines local files that look like images, and the player
@@ -41,6 +45,12 @@ STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 NOTES = []  # status lines for the agent, printed as an HTML comment after the player
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 ARBOR_URL = os.environ.get("ARBOR_TTS_URL", "http://127.0.0.1:8811/v1/audio/speech")
+ENGINES_FILE = os.path.expanduser("~/.config/t3-voice/engines")
+LOCAL_URL = os.environ.get("LOCAL_TTS_URL", "http://127.0.0.1:8813/v1/audio/speech")
+LOCAL_MODEL = os.environ.get("LOCAL_TTS_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16")
+# Agents pick ChatGPT voices; the local model gets the closest of its own speakers. Other names pass through,
+# so --voice Vivian or a Kokoro voice like af_heart work as well.
+LOCAL_VOICES = {"cove": "Ryan", "arbor": "Aiden", "ember": "Serena", "sol": "Ryan"}
 GOOGLE_TTS_URL = "https://translate.google.com/translate_tts"
 GOOGLE_MAX_CHARS = 190  # translate_tts rejects requests over ~200 characters
 GOOGLE_TEMPO = 1.25  # Ilias listens to the Google voice sped up; ffmpeg applies it (translate_tts ignores ttsspeed)
@@ -139,6 +149,32 @@ def chatgpt(text, voice):
             raise SystemExit(f"arbor-tts failed: {error}")
     if not audio:
         raise SystemExit("arbor-tts returned no audio")
+    return audio
+
+
+def engines():
+    """Voices to try before Google: T3_VOICE_ENGINES or the engines file, e.g. "local chatgpt"."""
+    names = os.environ.get("T3_VOICE_ENGINES")
+    if names is None:
+        try:
+            with open(ENGINES_FILE) as f:
+                names = f.read()
+        except OSError:
+            names = "chatgpt"
+    return [n for n in re.split(r"[\s,]+", names.lower()) if n in ("chatgpt", "local")]
+
+
+def local(text, voice):
+    """A TTS model on this machine behind an OpenAI-compatible endpoint (mlx-audio, Kokoro-FastAPI, ...)."""
+    body = {"model": LOCAL_MODEL, "input": text, "voice": LOCAL_VOICES.get(voice, voice), "response_format": "mp3"}
+    request = urllib.request.Request(LOCAL_URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:  # the first request after the server starts also loads the model
+        with urllib.request.urlopen(request, timeout=600) as response:
+            audio = response.read()
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError) as error:
+        raise SystemExit(f"local TTS failed: {error}")
+    if not audio:
+        raise SystemExit("local TTS returned no audio")
     return audio
 
 
@@ -383,12 +419,21 @@ def main():
         text = speakable(reply)
     if not text:
         sys.exit("nothing to speak")
-    try:
-        audio, engine = chatgpt(text, args.voice), f"chatgpt/{args.voice}"
-    except SystemExit as error:
-        failure = str(error)
+    audio, failures = None, []
+    for name in engines():
+        try:
+            if name == "local":
+                audio, engine = local(text, args.voice), f"local/{LOCAL_VOICES.get(args.voice, args.voice)}"
+            else:
+                audio, engine = chatgpt(text, args.voice), f"chatgpt/{args.voice}"
+            break
+        except SystemExit as error:
+            failures.append(str(error))
+            if name == "chatgpt":
+                request_repair(str(error), "Google Translate")
+    if audio is None:
+        failure = "; ".join(failures) or "no voice engine configured"
         NOTES.append(f"{failure}; using Google Translate")
-        request_repair(failure, "Google Translate")
         try:
             audio, engine = google(text), "google (fallback)"
         except SystemExit as google_error:
