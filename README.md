@@ -62,6 +62,24 @@ echo local > ~/.config/t3-voice/engines
 The first request downloads the model (about 4 GB) and loads it. Run the
 server as a launchd agent so it stays up.
 
+### Set up the local voice on Linux with an NVIDIA GPU
+
+[`local-tts/`](local-tts) serves the same Qwen3-TTS 1.7B CustomVoice model
+with the official `qwen-tts` package on CUDA, behind the same endpoint. It
+needs Docker with the NVIDIA Container Toolkit:
+
+```bash
+cd local-tts
+docker compose up -d --build
+echo local > ~/.config/t3-voice/engines
+```
+
+The first start downloads the model (about 4 GB) into `local-tts/hf/`. Loading
+needs about 4 GB of free GPU memory: if another program holds the GPU, the
+server waits until there is room. The container restarts on boot. On an RTX
+3060 a short sentence takes 3–7 seconds after warm-up, and requests run one at
+a time.
+
 ## Same words in the voice and the text
 
 Agents sometimes wrote the final message again after voicing it, and then it
