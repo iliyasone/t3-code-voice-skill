@@ -80,6 +80,31 @@ server waits until there is room. The container restarts on boot. On an RTX
 3060 a short sentence takes 3–7 seconds after warm-up, and requests run one at
 a time.
 
+### Higher quality on Linux: Breeze TTS 2
+
+[`breeze-tts/`](breeze-tts) serves [Breeze TTS 2](https://huggingface.co/BreezeBlue/breeze-tts-2)
+(3B, English and Chinese) behind the same endpoint. In blind listening tests
+on the Artificial Analysis leaderboard it ranks well above Qwen3-TTS. Its
+weights are for research and non-commercial use only.
+
+Breeze has no preset speakers, so `voices/` holds a reference clip and its
+exact transcript for each voice. The default, `juniper`, was designed from a
+text description (an open, upbeat, composed young woman). Every request
+clones it, so replies keep one voice whatever `--voice` the script sends. Add
+a voice by dropping `<name>.wav` and `<name>.txt` into `voices/`.
+
+```bash
+cd breeze-tts
+hf download BreezeBlue/breeze-tts-2 --local-dir weights   # ~7 GB
+docker compose -f ../local-tts/compose.yaml down          # both don't fit in 12 GB
+docker compose up -d --build
+```
+
+It runs in eager mode and holds about 8 GB of GPU memory. On an RTX 3060 it
+makes speech at about 1.2× real time after warm-up, so a long reply takes a
+minute or two. Replies in other languages, such as Russian, fail and fall back
+to Google.
+
 ## Same words in the voice and the text
 
 Agents sometimes wrote the final message again after voicing it, and then it

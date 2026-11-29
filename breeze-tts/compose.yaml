@@ -1,0 +1,43 @@
+# Breeze TTS 2 for the t3-voice skill: OpenAI-compatible /v1/audio/speech on 127.0.0.1:8813.
+# Weights (not in git, ~7 GB):  hf download BreezeBlue/breeze-tts-2 --local-dir weights
+#   docker compose up -d --build     start (and on every boot, via restart policy)
+#   docker compose logs -f           watch loading and requests
+# Needs ~8.5 GB of GPU memory, so it replaces the Qwen server in ../local-tts on a 12 GB card.
+services:
+  engine:
+    build: .
+    image: t3-voice-breeze:latest
+    container_name: t3-voice-breeze-engine
+    restart: unless-stopped
+    working_dir: /opt/breeze
+    command: python -m breeze_infer.api /models/breeze-tts-2 --host 0.0.0.0 --port 7860
+    volumes:
+      - ./weights:/models/breeze-tts-2:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10m
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  api:
+    image: t3-voice-breeze:latest
+    container_name: t3-voice-breeze
+    restart: unless-stopped
+    working_dir: /opt/adapter
+    command: python -m uvicorn adapter:app --host 0.0.0.0 --port 8813
+    environment:
+      - BREEZE_ENGINE_URL=http://engine:7860
+      - BREEZE_DEFAULT_VOICE=juniper
+    volumes:
+      - ./voices:/opt/adapter/voices:ro
+    ports:
+      - "127.0.0.1:8813:8813"
+    depends_on:
+      - engine
