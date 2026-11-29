@@ -35,7 +35,32 @@ estimated from sentence lengths and moved to the nearest pause in the audio.
   local service that exposes them as an OpenAI-compatible `/v1/audio/speech`
   endpoint at `127.0.0.1:8811`. You can point the script at another address
   with `ARBOR_TTS_URL`.
-- **Google Translate's free voice** takes over when the ChatGPT voice fails.
+- **Local models** run on your machine, with no account and no network. Any
+  server with an OpenAI-compatible `/v1/audio/speech` endpoint works; the
+  default is [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) 1.7B through
+  [mlx-audio](https://github.com/Blaizzy/mlx-audio) on Apple Silicon. On an M5
+  it makes speech a bit faster than real time. Each agent's ChatGPT voice maps
+  to a Qwen speaker (`cove` → Ryan, `arbor` → Aiden, `ember` → Serena); any
+  other `--voice` is passed to the server as is.
+- **Google Translate's free voice** takes over when the other voices fail.
+
+Pick the voices to try, in order, in `~/.config/t3-voice/engines` (or the
+`T3_VOICE_ENGINES` variable): `chatgpt` (the default), `local`, or both, such
+as `local chatgpt`. `LOCAL_TTS_URL` and `LOCAL_TTS_MODEL` point the script at
+another server or model, for example Kokoro-FastAPI.
+
+### Set up the local voice on a Mac
+
+```bash
+uv venv ~/.agents/mlx-audio/.venv -p 3.12
+uv pip install -p ~/.agents/mlx-audio/.venv "mlx-audio[server]"
+~/.agents/mlx-audio/.venv/bin/mlx_audio.server --host 127.0.0.1 --port 8813 \
+  --allowed-origins http://127.0.0.1
+echo local > ~/.config/t3-voice/engines
+```
+
+The first request downloads the model (about 4 GB) and loads it. Run the
+server as a launchd agent so it stays up.
 
 ## Same words in the voice and the text
 
