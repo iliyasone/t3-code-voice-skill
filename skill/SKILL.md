@@ -31,4 +31,4 @@ If the script fails, send the reply as text with one line saying the voice
 failed.
 
 Voices: Claude Opus `--voice cove`, Claude Fable `--voice ember`, Codex
-`--voice arbor`.
+`--voice arbor`, Gemini `--voice spruce`.

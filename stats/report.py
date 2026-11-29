@@ -18,7 +18,7 @@ import time
 from collections import defaultdict
 
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
-NAMES = {"cove": "Opus", "sol": "Opus", "ember": "Fable", "breeze": "Fable", "arbor": "GPT"}
+NAMES = {"cove": "Opus", "sol": "Opus", "ember": "Fable", "breeze": "Fable", "arbor": "GPT", "spruce": "Gemini"}
 
 
 def replies(since):
