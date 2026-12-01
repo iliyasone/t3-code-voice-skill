@@ -36,11 +36,23 @@ import uuid
 REPAIR_WEBHOOK_FILE = os.path.expanduser("~/.config/t3-voice/repair-webhook")
 REPAIR_COOLDOWN = 3 * 3600  # one repair thread at a time is enough; it may take a while
 OUT_DIR = os.path.expanduser("~/.cache/t3-voice")
-STATS_URL_FILE = os.path.expanduser("~/.config/t3-voice/stats-url")
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 NOTES = []  # status lines for the agent, printed as an HTML comment after the player
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-ARBOR_URL = os.environ.get("ARBOR_TTS_URL", "http://127.0.0.1:8811/v1/audio/speech")
+
+
+def config(name, default=""):
+    """One value from ~/.config/t3-voice/<name>, or the default when the file is missing."""
+    try:
+        with open(os.path.expanduser(f"~/.config/t3-voice/{name}")) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+# A machine without its own arbor-tts reaches another machine's one through a public URL and a key.
+ARBOR_URL = os.environ.get("ARBOR_TTS_URL") or config("arbor-url", "http://127.0.0.1:8811/v1/audio/speech")
+ARBOR_KEY = config("arbor-key")
 GOOGLE_TTS_URL = "https://translate.google.com/translate_tts"
 GOOGLE_MAX_CHARS = 190  # translate_tts rejects requests over ~200 characters
 GOOGLE_TEMPO = 1.25  # Ilias listens to the Google voice sped up; ffmpeg applies it (translate_tts ignores ttsspeed)
@@ -126,7 +138,10 @@ def speakable(md):
 def chatgpt(text, voice):
     """ChatGPT Read Aloud voice from the local arbor-tts service; it writes numbers out as words first."""
     body = {"input": text, "voice": voice, "spell_numbers": True}
-    request = urllib.request.Request(ARBOR_URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if ARBOR_KEY:
+        headers["Authorization"] = f"Bearer {ARBOR_KEY}"
+    request = urllib.request.Request(ARBOR_URL, json.dumps(body).encode(), headers)
     for attempt in range(2):
         try:
             with urllib.request.urlopen(request, timeout=600) as response:
@@ -211,11 +226,7 @@ def request_repair(error, fallback):
 
 def stats_url():
     """Public address of the listening-stats collector (stats/collector.py), or "" to send nothing."""
-    try:
-        with open(STATS_URL_FILE) as f:
-            return f.read().strip()
-    except OSError:
-        return ""
+    return config("stats-url")
 
 
 def log_reply(reply_id, args, engine, text):

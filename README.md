@@ -34,7 +34,9 @@ estimated from sentence lengths and moved to the nearest pause in the audio.
   [arbor-chatgpt-voice](https://github.com/iliyasone/arbor-chatgpt-voice), a
   local service that exposes them as an OpenAI-compatible `/v1/audio/speech`
   endpoint at `127.0.0.1:8811`. You can point the script at another address
-  with `ARBOR_TTS_URL`.
+  with `ARBOR_TTS_URL` or the file `~/.config/t3-voice/arbor-url`. When the
+  service requires a key (`ARBOR_TTS_KEY`), put it in
+  `~/.config/t3-voice/arbor-key`.
 - **Google Translate's free voice** takes over when the ChatGPT voice fails.
 
 ## Same words in the voice and the text
