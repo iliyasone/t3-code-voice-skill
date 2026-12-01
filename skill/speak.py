@@ -138,7 +138,7 @@ def speakable(md):
 def chatgpt(text, voice):
     """ChatGPT Read Aloud voice from the local arbor-tts service; it writes numbers out as words first."""
     body = {"input": text, "voice": voice, "spell_numbers": True}
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "User-Agent": "t3-voice"}  # Cloudflare blocks Python-urllib
     if ARBOR_KEY:
         headers["Authorization"] = f"Bearer {ARBOR_KEY}"
     request = urllib.request.Request(ARBOR_URL, json.dumps(body).encode(), headers)
