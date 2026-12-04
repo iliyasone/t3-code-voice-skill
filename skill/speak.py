@@ -515,9 +515,12 @@ def main():
         audio, engine, path = b"", "async", ""
         sig = sign_request(reply_id, args.voice, text)
         body = {"id": reply_id, "voice": args.voice, "text": text, "sig": sig}
-        kickoff_speak(lazy_url, body)
+        delegated = thread_id.startswith("thread:delegated-task:")
+        if not delegated:
+            kickoff_speak(lazy_url, body)
         ondemand = script_json({"u": lazy_url, "b": body})
-        NOTES.append(f"async ({args.voice}), {len(text)} chars, queued in {time.time() - started:.1f}s")
+        state = "on-demand (delegated)" if delegated else "queued"
+        NOTES.append(f"async ({args.voice}), {len(text)} chars, {state} in {time.time() - started:.1f}s")
 
     player = PLAYER.replace("__AUTOPLAY__", str(int(args.autoplay)))
     player = player.replace("__ID__", reply_id).replace("__THREAD__", thread_id)

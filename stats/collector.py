@@ -13,6 +13,7 @@ synthesizes it locally via arbor-tts (with Google Translate fallback).
 """
 
 import glob
+import hashlib
 import hmac
 import json
 import os
@@ -37,7 +38,8 @@ FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh", "thread"}
 _log_lock = threading.Lock()
 _synth_guard = threading.Lock()
 _synth_locks = {}
-_synth_started = {}
+_content_started = {}
+_reply_ckey = {}
 _reply_thread = {}
 _thread_last_play = {}
 
@@ -86,39 +88,75 @@ def prune_cache():
             pass
 
 
+def write_cache_file(path, audio):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = f"{path}.{threading.get_ident()}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(audio)
+    os.replace(tmp, path)
+
+
+def link_or_write_cache(src, dst, audio):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = f"{dst}.{threading.get_ident()}.tmp"
+    try:
+        os.link(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        write_cache_file(dst, audio)
+
+
 def get_or_synthesize(reply_id, voice, text):
-    """Return (audio_bytes, engine, cached) for a verified /speak request."""
+    """Return (audio_bytes, engine, cached) for a verified /speak request.
+
+    Deduplicates concurrent and repeated synthesis by (voice, text) so identical
+    replies with different reply_ids reuse one ChatGPT call and one cached MP3.
+    """
     cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+    ckey = hashlib.sha256(f"{voice}\n{text}".encode()).hexdigest()[:16]
+    content_path = os.path.join(CACHE_DIR, f"c-{ckey}.mp3")
     with _synth_guard:
-        entry = _synth_locks.get(reply_id)
+        entry = _synth_locks.get(ckey)
         if entry is None:
-            entry = [threading.Lock(), 0]
-            _synth_locks[reply_id] = entry
+            entry = [threading.Lock(), 0, set()]
+            _synth_locks[ckey] = entry
         entry[1] += 1
+        entry[2].add(reply_id)
+        _reply_ckey[reply_id] = ckey
     try:
         with entry[0]:
             if os.path.exists(cache_path):
                 with open(cache_path, "rb") as f:
                     return f.read(), "cache", True
+            if os.path.exists(content_path):
+                with open(content_path, "rb") as f:
+                    audio = f.read()
+                link_or_write_cache(content_path, cache_path, audio)
+                return audio, "cache", True
             with _synth_guard:
-                _synth_started[reply_id] = time.time()
+                _content_started[ckey] = time.time()
             try:
                 audio, engine = synthesize(text, voice)
             finally:
                 with _synth_guard:
-                    _synth_started.pop(reply_id, None)
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            tmp = f"{cache_path}.{threading.get_ident()}.tmp"
-            with open(tmp, "wb") as f:
-                f.write(audio)
-            os.replace(tmp, cache_path)
+                    _content_started.pop(ckey, None)
+            write_cache_file(cache_path, audio)
+            if not engine.startswith("google"):
+                link_or_write_cache(cache_path, content_path, audio)
             prune_cache()
             return audio, engine, False
     finally:
         with _synth_guard:
             entry[1] -= 1
             if entry[1] == 0:
-                _synth_locks.pop(reply_id, None)
+                _synth_locks.pop(ckey, None)
+                for rid in entry[2]:
+                    if _reply_ckey.get(rid) == ckey:
+                        _reply_ckey.pop(rid, None)
 
 
 def run_background_synth(reply_id, voice, text):
@@ -180,7 +218,8 @@ class Handler(BaseHTTPRequestHandler):
                 state["ready"] = True
             else:
                 with _synth_guard:
-                    started = _synth_started.get(reply_id)
+                    ckey = _reply_ckey.get(reply_id)
+                    started = _content_started.get(ckey) if ckey else None
                 if started:
                     state["synth_ago"] = round(max(0.0, time.time() - started), 1)
         try:
