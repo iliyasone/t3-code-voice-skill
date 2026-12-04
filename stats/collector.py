@@ -31,17 +31,48 @@ CACHE_DIR = os.path.join(OUT_DIR, "ondemand")
 CACHE_TTL = 7 * 86400
 MAX_SPEAK_BYTES = 262_144
 EVENTS = {"shown", "play", "pause", "ended", "leave", "blocked", "rate"}
-FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh"}
+PLAY_EVENTS = {"play", "pause", "ended", "leave"}
+FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh", "thread"}
 
 _log_lock = threading.Lock()
 _synth_guard = threading.Lock()
 _synth_locks = {}
+_reply_thread = {}
+_thread_last_play = {}
+
+
+def load_thread_activity():
+    """Seed per-thread last playback times from the existing log."""
+    try:
+        with open(STATS_FILE) as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                ev = event.get("e")
+                rid = event.get("id")
+                tid = event.get("thread")
+                if ev == "made" and rid and tid:
+                    _reply_thread[rid] = tid
+                elif ev in PLAY_EVENTS:
+                    tid = tid or _reply_thread.get(rid)
+                    if tid:
+                        ts = event.get("time") or 0
+                        if ts > _thread_last_play.get(tid, 0):
+                            _thread_last_play[tid] = ts
+    except OSError:
+        pass
 
 
 def append_event(event):
     with _log_lock:
         with open(STATS_FILE, "a") as f:
             f.write(json.dumps(event) + "\n")
+        if event.get("e") in PLAY_EVENTS:
+            tid = event.get("thread") or _reply_thread.get(event.get("id"))
+            if tid:
+                _thread_last_play[tid] = event["time"]
 
 
 def prune_cache():
@@ -113,8 +144,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        """Where the player of reply ?id= stopped and the last speed: the frame has no storage of its own."""
-        reply_id = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("id", [""])[0]
+        """Return saved player state (?id=) or seconds since last playback in a thread (?thread=)."""
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if "thread" in params:
+            tid = params["thread"][0]
+            with _log_lock:
+                last = _thread_last_play.get(tid)
+            self.send_json(200, {"played_ago": round(time.time() - last, 1) if last else None})
+            return
+        reply_id = params.get("id", [""])[0]
         state = {"at": 0, "rate": 1}
         try:
             with open(STATS_FILE) as f:
@@ -148,6 +186,10 @@ class Handler(BaseHTTPRequestHandler):
                 and re.fullmatch(r"[0-9a-f]{12}", str(event.get("id")))
             ):
                 event = {k: v for k, v in event.items() if k in FIELDS}
+                if "thread" in event and not (
+                    isinstance(event["thread"], str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", event["thread"])
+                ):
+                    event.pop("thread", None)
                 event["time"] = time.time()
                 append_event(event)
         try:
@@ -209,4 +251,5 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     os.makedirs(os.path.dirname(STATS_FILE), exist_ok=True)
+    load_thread_activity()
     Server(("127.0.0.1", int(os.environ.get("PORT", 8812))), Handler).serve_forever()

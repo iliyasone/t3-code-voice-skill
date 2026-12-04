@@ -37,6 +37,7 @@ import uuid
 
 REPAIR_WEBHOOK_FILE = os.path.expanduser("~/.config/t3-voice/repair-webhook")
 REPAIR_COOLDOWN = 3 * 3600  # one repair thread at a time is enough; it may take a while
+RECENT_PLAY_WINDOW = 300  # auto-preload replies for 5 minutes after any playback in the same thread
 OUT_DIR = os.path.expanduser("~/.cache/t3-voice")
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 NOTES = []  # status lines for the agent, printed as an HTML comment after the player
@@ -248,6 +249,22 @@ def stats_url():
     return config("stats-url")
 
 
+def recent_thread_play(thread_id):
+    """True when this thread had playback within RECENT_PLAY_WINDOW seconds."""
+    url = stats_url()
+    if not thread_id or not url:
+        return False
+    query = urllib.parse.urlencode({"thread": thread_id})
+    request = urllib.request.Request(f"{url}?{query}", headers={"User-Agent": "t3-voice"})
+    try:
+        with urllib.request.urlopen(request, timeout=2) as response:
+            data = json.loads(response.read())
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+        return False
+    ago = data.get("played_ago")
+    return isinstance(ago, (int, float)) and 0 <= ago < RECENT_PLAY_WINDOW
+
+
 def speak_url():
     """Public address of the on-demand synthesis endpoint (stats/collector.py), or "" when absent."""
     url = config("speak-url")
@@ -316,9 +333,10 @@ PLAYER = (
     'let k=0,pos=0;const rate=()=>{a.defaultPlaybackRate=a.playbackRate=R[k];r.textContent=R[k]+"×"};rate();'
     'const idle=()=>{g.disabled=false;g.textContent="▶\\uFE0E "+(pos?W.r+" · "+f(pos):W.p)};idle();'
     # Listening statistics: each event goes to the collector as a beacon (no reply needed, no CORS preflight).
-    'const E="__STATS__",I="__ID__",F=Date.now()-__MADE__<12e4;let U="user";'
+    'const E="__STATS__",I="__ID__",H="__THREAD__",F=Date.now()-__MADE__<12e4;let U="user";'
     'const L=(e,x)=>{if(E)try{navigator.sendBeacon(E,JSON.stringify({id:I,e,at:Math.round(a.currentTime*10)/10,'
-    'd:Math.round((a.duration||0)*10)/10,rate:R[k],dev:/Mobi|Android/i.test(navigator.userAgent)?"phone":"desktop",...x}))}catch(_){}};'
+    'd:Math.round((a.duration||0)*10)/10,rate:R[k],dev:/Mobi|Android/i.test(navigator.userAgent)?"phone":"desktop",'
+    '...(H?{thread:H}:{}),...x}))}catch(_){}};'
     'r.onclick=()=>{k=(k+1)%R.length;rate();L("rate")};'
     # The frame has an opaque origin and no storage, so the collector remembers where this reply stopped
     # and the last chosen speed; a reopened reply resumes from there.
@@ -459,8 +477,13 @@ def main():
         sys.exit("nothing to speak")
 
     reply_id = uuid.uuid4().hex[:12]
+    thread_id = re.sub(r"[^A-Za-z0-9_.:-]", "", os.environ.get("T3CODE_THREAD_ID") or "")[:128]
     lazy_url = speak_url()
     preload = args.preload or args.autoplay or args.karaoke or not (ARBOR_KEY and lazy_url)
+    auto_preloaded = False
+    if not preload and recent_thread_play(thread_id):
+        preload = True
+        auto_preloaded = True
     os.makedirs(OUT_DIR, exist_ok=True)
 
     if preload:
@@ -472,7 +495,8 @@ def main():
         with open(path, "wb") as f:
             f.write(PNG_SIGNATURE + audio)
         ondemand = "null"
-        NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s")
+        reason = " (auto-preloaded: recent play in thread)" if auto_preloaded else ""
+        NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s{reason}")
     else:
         audio, engine, path = b"", "on-demand", ""
         sig = sign_request(reply_id, args.voice, text)
@@ -480,7 +504,8 @@ def main():
         NOTES.append(f"on-demand ({args.voice}), {len(text)} chars, ready in {time.time() - started:.1f}s")
 
     player = PLAYER.replace("__AUTOPLAY__", str(int(args.autoplay)))
-    player = player.replace("__ID__", reply_id).replace("__STATS__", stats_url()).replace("__ONDEMAND__", ondemand)
+    player = player.replace("__ID__", reply_id).replace("__THREAD__", thread_id)
+    player = player.replace("__STATS__", stats_url()).replace("__ONDEMAND__", ondemand)
     if args.karaoke:
         times = json.dumps(sentence_starts(spoken, audio))
         player = KARAOKE.replace("__BODY__", body).replace("__PLAYER__", player).replace("__TIMES__", times)
