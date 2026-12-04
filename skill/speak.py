@@ -20,6 +20,8 @@ strips the signature again before playback.
 import argparse
 import concurrent.futures
 import glob
+import hashlib
+import hmac
 import html
 import http.client
 import json
@@ -203,7 +205,7 @@ def google(text):
         return audio
 
 
-def request_repair(error, fallback):
+def request_repair(error, fallback, notes=None):
     """Start a T3 thread that repairs the ChatGPT voice, unless one was started recently."""
     stamp = f"{OUT_DIR}/repair-requested"
     if os.path.exists(stamp) and time.time() - os.path.getmtime(stamp) < REPAIR_COOLDOWN:
@@ -217,11 +219,28 @@ def request_repair(error, fallback):
         request = urllib.request.Request(url, json.dumps(body).encode(), headers)
         urllib.request.urlopen(request, timeout=15).close()
     except (OSError, urllib.error.URLError, http.client.HTTPException) as e:
-        NOTES.append(f"could not request a repair: {e}")
+        if notes is not None:
+            notes.append(f"could not request a repair: {e}")
         return
     os.makedirs(OUT_DIR, exist_ok=True)
     open(stamp, "w").close()
-    NOTES.append("started a repair thread")
+    if notes is not None:
+        notes.append("started a repair thread")
+
+
+def synthesize(text, voice, notes=None):
+    """Synthesize MP3 audio via arbor-tts, falling back to Google Translate and triggering repair on failure."""
+    try:
+        return chatgpt(text, voice), f"chatgpt/{voice}"
+    except SystemExit as error:
+        failure = str(error)
+        if notes is not None:
+            notes.append(f"{failure}; using Google Translate")
+        request_repair(failure, "Google Translate", notes)
+        try:
+            return google(text), "google (fallback)"
+        except SystemExit as google_error:
+            raise SystemExit(f"t3-voice: {failure}; Google Translate failed too: {google_error}")
 
 
 def stats_url():
@@ -229,11 +248,38 @@ def stats_url():
     return config("stats-url")
 
 
-def log_reply(reply_id, args, engine, text):
+def speak_url():
+    """Public address of the on-demand synthesis endpoint (stats/collector.py), or "" when absent."""
+    url = config("speak-url")
+    if url:
+        return url
+    stats = stats_url()
+    return stats[:-6] + "/speak" if stats.endswith("/stats") else ""
+
+
+def sign_request(reply_id, voice, text, key=None):
+    """HMAC-SHA256 over (reply_id, voice, text) so the player can request synthesis without holding the key."""
+    secret = (ARBOR_KEY if key is None else key).encode()
+    return hmac.new(secret, f"{reply_id}\n{voice}\n{text}".encode(), hashlib.sha256).hexdigest()
+
+
+def script_json(value):
+    """JSON safe to embed inside an inline <script> tag."""
+    return (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def log_reply(reply_id, args, engine, text, preloaded=True):
     """One line per voiced reply; the player's events join it by id in stats/report.py."""
     record = {
-        "id": reply_id, "e": "made", "time": time.time(), "autoplay": args.autoplay, "voice": args.voice,
-        "engine": engine, "text": text, "agent": "claude" if os.environ.get("CLAUDECODE") else "codex",
+        "id": reply_id, "e": "made", "time": time.time(), "autoplay": args.autoplay, "preloaded": preloaded,
+        "voice": args.voice, "engine": engine, "text": text,
+        "agent": "claude" if os.environ.get("CLAUDECODE") else "codex",
         "thread": os.environ.get("T3CODE_THREAD_ID"), "karaoke": args.karaoke,
     }
     try:
@@ -247,18 +293,28 @@ def log_reply(reply_id, args, engine, text):
 PLAYER = (
     # Own controls instead of <audio controls>: T3's full-screen button covers the native speed menu.
     # The right 44px stay empty for that button. Until the first play it is one quiet "Listen" pill;
-    # seek and speed appear once it plays.
+    # seek and speed appear once it plays. Labels follow the viewer's browser language (navigator.language).
+    # Without --preload the audio is synthesized on the first press via the signed /speak endpoint.
     '<style>#p{display:flex;align-items:center;gap:10px;height:44px;padding-right:44px;font:13px var(--font-sans)}'
-    '#p button{flex:none;height:32px;border:1px solid var(--border);border-radius:16px;background:var(--secondary);'
-    'color:var(--secondary-foreground);font:inherit;cursor:pointer;padding:0 12px}#r{min-width:52px}'
+    '#p button{flex:none;display:inline-flex;align-items:center;gap:6px;height:32px;border:1px solid var(--border);'
+    'border-radius:16px;background:var(--secondary);color:var(--secondary-foreground);font:inherit;cursor:pointer;padding:0 12px}'
+    '#p button:disabled{cursor:wait;opacity:.8}#r{min-width:52px;justify-content:center}'
     '#s{flex:1;min-width:40px;accent-color:var(--primary)}#t{flex:none;color:var(--muted-foreground);font-variant-numeric:tabular-nums}'
-    '#p.c #s,#p.c #r{display:none}</style>'
-    '<div id=p class=c><button id=g>▶&#xFE0E; __LABEL__</button><input id=s type=range min=0 max=1 step=any value=0>'
+    '#p.c #s,#p.c #r{display:none}'
+    '.sp{width:12px;height:12px;border:1.5px solid currentColor;border-top-color:transparent;border-radius:50%;animation:sp .7s linear infinite}'
+    '@keyframes sp{to{transform:rotate(360deg)}}</style>'
+    '<div id=p class=c><button id=g>▶&#xFE0E;</button><input id=s type=range min=0 max=1 step=any value=0>'
     '<span id=t></span><button id=r>1×</button></div><audio id=a preload=metadata></audio><script>'
-    'const S="__PATH__",b=atob(S.slice(S.indexOf(",")+1));'
-    'a.src=URL.createObjectURL(new Blob([Uint8Array.from(b,c=>c.charCodeAt(0)).slice(8)],{type:"audio/mpeg"}));'
+    'const RU=/^ru\\b/i.test((navigator.languages&&navigator.languages[0])||navigator.language||"");'
+    'const W=RU?{p:"Прослушать",r:"Продолжить",l:"Готовлю…",e:"Повторить"}:{p:"Listen",r:"Resume",l:"Loading…",e:"Retry"};'
+    'const S="__PATH__",O=__ONDEMAND__;'
+    'const SIL="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";'
+    'let ready=false,busy=false;'
+    'if(S){const b=atob(S.slice(S.indexOf(",")+1));'
+    'a.src=URL.createObjectURL(new Blob([Uint8Array.from(b,c=>c.charCodeAt(0)).slice(8)],{type:"audio/mpeg"}));ready=true}'
     'const R=[1,1.25,1.5,1.75,2],f=x=>(x/60|0)+":"+String(x%60|0).padStart(2,"0");'
     'let k=0,pos=0;const rate=()=>{a.defaultPlaybackRate=a.playbackRate=R[k];r.textContent=R[k]+"×"};rate();'
+    'const idle=()=>{g.disabled=false;g.textContent="▶\\uFE0E "+(pos?W.r+" · "+f(pos):W.p)};idle();'
     # Listening statistics: each event goes to the collector as a beacon (no reply needed, no CORS preflight).
     'const E="__STATS__",I="__ID__",F=Date.now()-__MADE__<12e4;let U="user";'
     'const L=(e,x)=>{if(E)try{navigator.sendBeacon(E,JSON.stringify({id:I,e,at:Math.round(a.currentTime*10)/10,'
@@ -266,20 +322,26 @@ PLAYER = (
     'r.onclick=()=>{k=(k+1)%R.length;rate();L("rate")};'
     # The frame has an opaque origin and no storage, so the collector remembers where this reply stopped
     # and the last chosen speed; a reopened reply resumes from there.
-    'const go=()=>{if(pos&&a.readyState&&a.paused&&!a.currentTime)a.currentTime=pos};'
+    'const go=()=>{if(pos&&a.readyState){a.currentTime=pos;pos=0}};'
     'E&&fetch(E+"?id="+I).then(x=>x.json()).then(x=>{k=Math.max(0,R.indexOf(x.rate));rate();'
-    'if(x.at>1&&p.className){pos=x.at;g.textContent="▶\uFE0E __RESUME__ · "+f(pos);go()}}).catch(()=>{});'
-    'g.onclick=()=>a.paused?a.play():a.pause();'
-    'a.onplay=()=>{L("play",{by:U});U="user";p.className="";g.textContent="❚❚"};'
-    'a.onpause=()=>{L("pause");g.textContent="▶\uFE0E"};addEventListener("pagehide",()=>a.paused||L("leave"));'
-    'a.onloadedmetadata=a.ontimeupdate=()=>{go();s.max=a.duration||1;s.value=a.currentTime;'
-    't.textContent=p.className?f(a.duration||0):f(a.currentTime)+" / "+f(a.duration||0)};s.oninput=()=>a.currentTime=+s.value;'
+    'if(x.at>1&&p.className){pos=x.at;if(!busy)idle();if(ready)go()}}).catch(()=>{});'
+    'const load=()=>{if(busy||!O)return;busy=true;g.disabled=true;g.innerHTML="<span class=sp></span>"+W.l;'
+    'a.src=SIL;a.play().then(()=>{if(!ready)a.pause()}).catch(()=>{});'
+    'fetch(O.u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(O.b)})'
+    '.then(x=>{if(!x.ok)throw 0;return x.blob()})'
+    '.then(b=>{a.src=URL.createObjectURL(b);ready=true;busy=false;g.disabled=false;rate();return a.play().catch(idle)})'
+    '.catch(()=>{busy=false;g.disabled=false;g.textContent="▶\\uFE0E "+W.e})};'
+    'g.onclick=()=>ready?(a.paused?a.play():a.pause()):load();'
+    'a.onplay=()=>{if(!ready)return;L("play",{by:U});U="user";p.className="";g.textContent="❚❚"};'
+    'a.onpause=()=>{if(!ready)return;L("pause");g.textContent="▶\\uFE0E"};addEventListener("pagehide",()=>!ready||a.paused||L("leave"));'
+    'a.onloadedmetadata=a.ontimeupdate=()=>{if(!ready)return;go();s.max=a.duration||1;s.value=a.currentTime;'
+    't.textContent=p.className?f(a.duration||0):f(a.currentTime)+" / "+f(a.duration||0)};s.oninput=()=>{if(ready)a.currentTime=+s.value};'
     # Media keys and a "play/pause" gesture reach the reply through the app's media session; at the end it
     # rewinds and stays paused, so the session (and the gesture) survives to play it again.
-    'const M=navigator.mediaSession;if(M){M.setActionHandler("play",()=>a.play());M.setActionHandler("pause",()=>a.pause());'
-    'M.setActionHandler("stop",()=>{a.pause();a.currentTime=0})}a.onended=()=>{L("ended");a.currentTime=0;a.pause()};L("shown",{fresh:F});'
+    'const M=navigator.mediaSession;if(M){M.setActionHandler("play",()=>ready?a.play():load());M.setActionHandler("pause",()=>ready&&a.pause());'
+    'M.setActionHandler("stop",()=>{if(!ready)return;a.pause();a.currentTime=0})}a.onended=()=>{if(!ready)return;L("ended");a.currentTime=0;a.pause()};L("shown",{fresh:F});'
     # Only an --autoplay reply starts by itself, and only when freshly made, not when the thread is reopened.
-    '__AUTOPLAY__&&F&&(U="auto",a.play().catch(()=>{U="user";L("blocked")}))</script>'
+    '__AUTOPLAY__&&ready&&F&&(U="auto",a.play().catch(()=>{U="user";L("blocked")}))</script>'
 )
 
 
@@ -380,8 +442,9 @@ KARAOKE = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--last", action="store_true", help="speak the previous reply of this session")
-    parser.add_argument("--autoplay", action="store_true", help="start playing as soon as the reply appears")
-    parser.add_argument("--karaoke", action="store_true", help="show the whole reply and highlight the sentence being read")
+    parser.add_argument("--preload", action="store_true", help="synthesize audio now instead of waiting for a press")
+    parser.add_argument("--autoplay", action="store_true", help="start playing as soon as the reply appears (implies --preload)")
+    parser.add_argument("--karaoke", action="store_true", help="show the whole reply and highlight the sentence being read (implies --preload)")
     parser.add_argument("--voice", default="sol", help="ChatGPT voice: arbor, sol, breeze, juniper, maple, vale, ... (default: sol)")
     args = parser.parse_args()
 
@@ -394,35 +457,34 @@ def main():
         text = speakable(reply)
     if not text:
         sys.exit("nothing to speak")
-    try:
-        audio, engine = chatgpt(text, args.voice), f"chatgpt/{args.voice}"
-    except SystemExit as error:
-        failure = str(error)
-        NOTES.append(f"{failure}; using Google Translate")
-        request_repair(failure, "Google Translate")
-        try:
-            audio, engine = google(text), "google (fallback)"
-        except SystemExit as google_error:
-            sys.exit(f"t3-voice: {failure}; Google Translate failed too: {google_error}")
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    for old in glob.glob(f"{OUT_DIR}/*.png"):
-        if time.time() - os.path.getmtime(old) > 7 * 86400:
-            os.remove(old)
     reply_id = uuid.uuid4().hex[:12]
-    path = f"{OUT_DIR}/{reply_id}.png"
-    with open(path, "wb") as f:
-        f.write(PNG_SIGNATURE + audio)
+    lazy_url = speak_url()
+    preload = args.preload or args.autoplay or args.karaoke or not (ARBOR_KEY and lazy_url)
+    os.makedirs(OUT_DIR, exist_ok=True)
 
-    russian = re.search(r"[а-яё]", text, re.I)
-    player = PLAYER.replace("__LABEL__", "Прослушать" if russian else "Listen")
-    player = player.replace("__RESUME__", "Продолжить" if russian else "Resume").replace("__AUTOPLAY__", str(int(args.autoplay)))
-    player = player.replace("__ID__", reply_id).replace("__STATS__", stats_url())
+    if preload:
+        audio, engine = synthesize(text, args.voice, NOTES)
+        for old in glob.glob(f"{OUT_DIR}/*.png"):
+            if time.time() - os.path.getmtime(old) > 7 * 86400:
+                os.remove(old)
+        path = f"{OUT_DIR}/{reply_id}.png"
+        with open(path, "wb") as f:
+            f.write(PNG_SIGNATURE + audio)
+        ondemand = "null"
+        NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s")
+    else:
+        audio, engine, path = b"", "on-demand", ""
+        sig = sign_request(reply_id, args.voice, text)
+        ondemand = script_json({"u": lazy_url, "b": {"id": reply_id, "voice": args.voice, "text": text, "sig": sig}})
+        NOTES.append(f"on-demand ({args.voice}), {len(text)} chars, ready in {time.time() - started:.1f}s")
+
+    player = PLAYER.replace("__AUTOPLAY__", str(int(args.autoplay)))
+    player = player.replace("__ID__", reply_id).replace("__STATS__", stats_url()).replace("__ONDEMAND__", ondemand)
     if args.karaoke:
         times = json.dumps(sentence_starts(spoken, audio))
         player = KARAOKE.replace("__BODY__", body).replace("__PLAYER__", player).replace("__TIMES__", times)
-    log_reply(reply_id, args, engine, text)
-    NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s")
+    log_reply(reply_id, args, engine, text, preloaded=preload)
     # Agents tended to write the final message anew after voicing it, sometimes in another language.
     if args.karaoke:
         NOTES.append("the reply is in the player; send one short line as the final message.")

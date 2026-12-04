@@ -5,7 +5,7 @@ description: always enabled — use for every reply, unless the user explicitly 
 
 # t3-voice
 
-Always on: voice every reply unless Ilias explicitly asks not to.
+Always on: add the voice player to every reply unless the user explicitly asks not to.
 
 Paths, URLs and code blocks are not read aloud, so write files as named links:
 `[SKILL.md](/abs/path/SKILL.md)`.
@@ -14,7 +14,7 @@ Paths, URLs and code blocks are not read aloud, so write files as named links:
 2. Pipe the exact text into the script:
 
    ```bash
-   ~/.agents/skills/t3-voice/speak.py --voice <voice> [--autoplay] <<'EOF'
+   ~/.agents/skills/t3-voice/speak.py --voice <voice> [--preload | --autoplay] <<'EOF'
    <the reply, verbatim>
    EOF
    ```
@@ -23,9 +23,12 @@ Paths, URLs and code blocks are not read aloud, so write files as named links:
    `height` = `80`. Skip `html_preview`.
 4. Send the same text as your final reply. The player sits above it.
 
-Without `--autoplay` the player is a quiet "Listen" button: the default. Add
-`--autoplay` only when Ilias needs to hear the answer now: he says he is busy
-or away from the screen, or asks for a voice answer.
+By default (no `--preload`, no `--autoplay`), the player is a quiet button that
+synthesizes audio only when pressed. Add `--preload` when voice is likely needed
+in this chat (for example, the user is already listening to replies in this
+thread or asked for a spoken explanation). Add `--autoplay` (which implies
+`--preload`) only when the user needs to hear the answer right away: they say
+they are busy or away from the screen, or ask for a voice answer.
 
 If the script fails, send the reply as text with one line saying the voice
 failed.

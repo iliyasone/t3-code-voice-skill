@@ -1,32 +1,116 @@
 #!/usr/bin/env python3
-"""Collect listening events from the voice player.
+"""Collect listening events and synthesize audio on demand for the voice player.
 
 The player in each voiced reply sends beacons (shown, play, pause, ended, leave,
-blocked, rate) to this server; it appends them to the same JSON Lines file where
-speak.py logs every voiced reply. stats/report.py reads that file. A GET tells a
-reopened player where it stopped and which speed was chosen last.
+blocked, rate) to POST /stats; this server appends them to the same JSON Lines
+file where speak.py logs every voiced reply. GET /stats?id=... tells a reopened
+player where it stopped and which speed was chosen last.
+
+For replies rendered without --preload, the player sends a signed POST /speak
+request when the user presses Play. This server verifies the HMAC signature
+against ~/.config/t3-voice/arbor-key, serves a cached MP3 if present, or
+synthesizes it locally via arbor-tts (with Google Translate fallback).
 """
 
+import glob
+import hmac
 import json
 import os
 import re
+import sys
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "skill"))
+from speak import ARBOR_KEY, OUT_DIR, sign_request, synthesize  # noqa: E402
+
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
+CACHE_DIR = os.path.join(OUT_DIR, "ondemand")
+CACHE_TTL = 7 * 86400
+MAX_SPEAK_BYTES = 262_144
 EVENTS = {"shown", "play", "pause", "ended", "leave", "blocked", "rate"}
 FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh"}
 
+_log_lock = threading.Lock()
+_synth_guard = threading.Lock()
+_synth_locks = {}
+
+
+def append_event(event):
+    with _log_lock:
+        with open(STATS_FILE, "a") as f:
+            f.write(json.dumps(event) + "\n")
+
+
+def prune_cache():
+    cutoff = time.time() - CACHE_TTL
+    for old in glob.glob(os.path.join(CACHE_DIR, "*.mp3")):
+        try:
+            if os.path.getmtime(old) < cutoff:
+                os.remove(old)
+        except OSError:
+            pass
+
+
+def get_or_synthesize(reply_id, voice, text):
+    """Return (audio_bytes, engine, cached) for a verified /speak request."""
+    cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+    with _synth_guard:
+        entry = _synth_locks.get(reply_id)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _synth_locks[reply_id] = entry
+        entry[1] += 1
+    try:
+        with entry[0]:
+            if os.path.exists(cache_path):
+                with open(cache_path, "rb") as f:
+                    return f.read(), "cache", True
+            audio, engine = synthesize(text, voice)
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = f"{cache_path}.{threading.get_ident()}.tmp"
+            with open(tmp, "wb") as f:
+                f.write(audio)
+            os.replace(tmp, cache_path)
+            prune_cache()
+            return audio, engine, False
+    finally:
+        with _synth_guard:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _synth_locks.pop(reply_id, None)
+
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self):
-        self.send_response(204)
+    def send_cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
 
-    do_OPTIONS = reply
+    def send_bytes(self, status, body, content_type, extra=None):
+        try:
+            self.send_response(status)
+            self.send_cors()
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_json(self, status, data):
+        self.send_bytes(status, json.dumps(data).encode(), "application/json", {"Cache-Control": "no-store"})
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_cors()
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
 
     def do_GET(self):
         """Where the player of reply ?id= stopped and the last speed: the frame has no storage of its own."""
@@ -42,16 +126,16 @@ class Handler(BaseHTTPRequestHandler):
                         state["at"] = 0 if event["e"] == "ended" else event.get("at") or 0
         except (OSError, ValueError):
             pass
-        body = json.dumps(state).encode()
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.send_json(200, state)
 
     def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/speak":
+            self.handle_speak()
+            return
+        self.handle_stats()
+
+    def handle_stats(self):
         length = int(self.headers.get("Content-Length") or 0)
         if 0 < length <= 2048:
             try:
@@ -65,14 +149,64 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 event = {k: v for k, v in event.items() if k in FIELDS}
                 event["time"] = time.time()
-                with open(STATS_FILE, "a") as f:
-                    f.write(json.dumps(event) + "\n")
-        self.reply()
+                append_event(event)
+        try:
+            self.send_response(204)
+            self.send_cors()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def handle_speak(self):
+        if not ARBOR_KEY:
+            self.send_json(503, {"error": "on-demand synthesis is not configured"})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if not (0 < length <= MAX_SPEAK_BYTES):
+            self.send_json(400, {"error": "invalid payload size"})
+            return
+        try:
+            data = json.loads(self.rfile.read(length))
+        except ValueError:
+            self.send_json(400, {"error": "invalid json"})
+            return
+        reply_id = str(data.get("id") or "") if isinstance(data, dict) else ""
+        voice = str(data.get("voice") or "") if isinstance(data, dict) else ""
+        text = str(data.get("text") or "") if isinstance(data, dict) else ""
+        sig = str(data.get("sig") or "") if isinstance(data, dict) else ""
+        if (
+            not re.fullmatch(r"[0-9a-f]{12}", reply_id)
+            or not re.fullmatch(r"[a-z0-9_-]{1,32}", voice)
+            or not text.strip()
+            or not sig
+        ):
+            self.send_json(400, {"error": "missing or invalid fields"})
+            return
+        expected = sign_request(reply_id, voice, text, ARBOR_KEY)
+        if not hmac.compare_digest(expected, sig):
+            self.send_json(403, {"error": "invalid signature"})
+            return
+        started = time.time()
+        try:
+            audio, engine, cached = get_or_synthesize(reply_id, voice, text)
+        except SystemExit as error:
+            self.send_json(502, {"error": str(error)})
+            return
+        if not cached:
+            append_event({
+                "id": reply_id, "e": "synth", "engine": engine, "voice": voice,
+                "ms": int((time.time() - started) * 1000), "time": time.time(),
+            })
+        self.send_bytes(200, audio, "audio/mpeg", {"Cache-Control": f"private, max-age={CACHE_TTL}"})
 
     def log_message(self, *args):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 if __name__ == "__main__":
     os.makedirs(os.path.dirname(STATS_FILE), exist_ok=True)
-    ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("PORT", 8812))), Handler).serve_forever()
+    Server(("127.0.0.1", int(os.environ.get("PORT", 8812))), Handler).serve_forever()

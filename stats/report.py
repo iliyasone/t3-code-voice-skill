@@ -42,6 +42,7 @@ def replies(since):
         yield {
             "agent": NAMES.get(reply["voice"], reply["voice"]),
             "autoplay": reply["autoplay"],
+            "preloaded": reply.get("preloaded", True),
             "seen": any(e["e"] == "shown" for e in log),
             "auto": any(e.get("by") == "auto" for e in plays),
             "played": bool(plays),
@@ -65,11 +66,13 @@ def summary(rows):
     played = [r for r in seen if r["played"]]
     finished = [r for r in played if (r["share"] or 0) >= 0.9]
     calls = [v for v in map(verdict, seen) if v is not None]
+    preloaded = [r for r in seen if r["preloaded"]]
     auto = [r for r in seen if r["autoplay"]]
     pct = lambda a, b: f"{len(a)}/{len(b)} ({100 * len(a) // len(b)}%)" if b else "—"
     return [
         ("Replies", str(len(rows))),
         ("Seen", str(len(seen))),
+        ("Preloaded", pct(preloaded, seen)),
         ("Autoplay", pct(auto, seen)),
         ("Played", pct(played, seen)),
         ("Finished", pct(finished, played)),

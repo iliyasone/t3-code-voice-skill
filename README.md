@@ -16,13 +16,19 @@ passes the script's output to T3's `html_render` tool. The script:
 
 1. Removes everything that sounds bad when read aloud: Markdown markup, code
    blocks, URLs and file paths.
-2. Synthesizes speech. Each agent has its own voice: Claude Opus speaks with
-   `cove`, Claude Fable with `ember`, Codex with `arbor`, Gemini with `spruce`.
-3. Saves the MP3 behind a PNG signature with a `.png` name. `html_render`
-   inlines only local files that look like images, so this is how the audio
-   gets into the page. The player strips the signature before playback.
-4. Prints a player with play/pause, seek and playback speed.
-   Media keys work too. It plays on its own only with `--autoplay`.
+2. By default (when an on-demand synthesis endpoint and key are configured),
+   prints the player immediately with a signed payload; speech is synthesized
+   only when the user presses Play. With `--preload` (or `--autoplay` /
+   `--karaoke`, or with no remote endpoint), it synthesizes speech upfront.
+   Each agent has its own voice: Claude Opus speaks with `cove`, Claude Fable
+   with `ember`, Codex with `arbor`, Gemini with `spruce`.
+3. For preloaded replies, saves the MP3 behind a PNG signature with a `.png`
+   name. `html_render` inlines only local files that look like images, so this
+   is how the audio gets into the page. The player strips the signature before
+   playback.
+4. Prints a player with play/pause, seek and playback speed, with button labels
+   matching the viewer's browser language (`navigator.language`). Media keys
+   work too. It plays on its own only with `--autoplay`.
 
 With `--karaoke` the player also shows the whole reply and highlights the
 sentence being read; a click on a sentence plays from it. Sentence times are
