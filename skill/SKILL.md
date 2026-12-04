@@ -23,12 +23,13 @@ Paths, URLs and code blocks are not read aloud, so write files as named links:
    `height` = `80`. Skip `html_preview`.
 4. Send the same text as your final reply. The player sits above it.
 
-By default (no `--preload`, no `--autoplay`), the player is a quiet button that
-synthesizes audio only when pressed. Add `--preload` when voice is likely needed
-in this chat (for example, the user is already listening to replies in this
-thread or asked for a spoken explanation). Add `--autoplay` (which implies
-`--preload`) only when the user needs to hear the answer right away: they say
-they are busy or away from the screen, or ask for a voice answer.
+By default (no `--preload`, no `--autoplay`), the script starts synthesis on the
+server in the background and returns immediately so you do not block the final
+reply; the player loads the audio right after it appears. Add `--preload` only
+when you explicitly want to wait for synthesis to finish and embed the audio
+before sending the reply. Add `--autoplay` (which implies `--preload`) only when
+the user needs to hear the answer right away: they say they are busy or away
+from the screen, or ask for a voice answer.
 
 If the script fails, send the reply as text with one line saying the voice
 failed.

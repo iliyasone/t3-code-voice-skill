@@ -37,7 +37,6 @@ import uuid
 
 REPAIR_WEBHOOK_FILE = os.path.expanduser("~/.config/t3-voice/repair-webhook")
 REPAIR_COOLDOWN = 3 * 3600  # one repair thread at a time is enough; it may take a while
-RECENT_PLAY_WINDOW = 300  # auto-preload replies for 5 minutes after any playback in the same thread
 OUT_DIR = os.path.expanduser("~/.cache/t3-voice")
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 NOTES = []  # status lines for the agent, printed as an HTML comment after the player
@@ -249,20 +248,21 @@ def stats_url():
     return config("stats-url")
 
 
-def recent_thread_play(thread_id):
-    """True when this thread had playback within RECENT_PLAY_WINDOW seconds."""
-    url = stats_url()
-    if not thread_id or not url:
-        return False
-    query = urllib.parse.urlencode({"thread": thread_id})
-    request = urllib.request.Request(f"{url}?{query}", headers={"User-Agent": "t3-voice"})
+def kickoff_speak(url, body):
+    """Ask the server to start synthesizing in the background right away (returns on 202)."""
+    sep = "&" if "?" in url else "?"
+    request = urllib.request.Request(
+        f"{url}{sep}async=1",
+        json.dumps(body).encode(),
+        {"Content-Type": "application/json", "User-Agent": "t3-voice"},
+    )
     try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            data = json.loads(response.read())
-    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+        with urllib.request.urlopen(request, timeout=3) as response:
+            response.read()
+        return True
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
+        NOTES.append(f"background kickoff failed ({error}); player will synthesize when opened")
         return False
-    ago = data.get("played_ago")
-    return isinstance(ago, (int, float)) and 0 <= ago < RECENT_PLAY_WINDOW
 
 
 def speak_url():
@@ -328,44 +328,55 @@ PLAYER = (
     'const W=RU?{p:"Прослушать",r:"Продолжить",l:"Озвучиваю…",e:"Повторить"}:{p:"Listen",r:"Resume",l:"Generating…",e:"Retry"};'
     'const S="__PATH__",O=__ONDEMAND__;'
     'const SIL="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";'
-    'let ready=false,busy=false;'
+    'let ready=false,inflight=null,want=false,tm=0,synthAt=0;'
     'if(S){const b=atob(S.slice(S.indexOf(",")+1));'
     'a.src=URL.createObjectURL(new Blob([Uint8Array.from(b,c=>c.charCodeAt(0)).slice(8)],{type:"audio/mpeg"}));ready=true}'
     'const R=[1,1.25,1.5,1.75,2],f=x=>(x/60|0)+":"+String(x%60|0).padStart(2,"0");'
     'let k=0,pos=0;const rate=()=>{a.defaultPlaybackRate=a.playbackRate=R[k];r.textContent=R[k]+"×"};rate();'
-    'const idle=()=>{g.disabled=false;g.textContent="▶\\uFE0E "+(pos?W.r+" · "+f(pos):W.p)};idle();'
+    'const idle=()=>{g.disabled=false;g.innerHTML="<span>▶&#xFE0E; "+(pos?W.r+" · "+f(pos):W.p)+"</span>"};idle();'
     # Listening statistics: each event goes to the collector as a beacon (no reply needed, no CORS preflight).
-    'const E="__STATS__",I="__ID__",H="__THREAD__",F=Date.now()-__MADE__<12e4;let U="user";'
+    'const E="__STATS__",I="__ID__",H="__THREAD__",M0=__MADE__,F=Date.now()-M0<12e4;let U="user";'
     'const L=(e,x)=>{if(E)try{navigator.sendBeacon(E,JSON.stringify({id:I,e,at:Math.round(a.currentTime*10)/10,'
     'd:Math.round((a.duration||0)*10)/10,rate:R[k],dev:/Mobi|Android/i.test(navigator.userAgent)?"phone":"desktop",'
     '...(H?{thread:H}:{}),...x}))}catch(_){}};'
     'r.onclick=()=>{k=(k+1)%R.length;rate();L("rate")};'
-    # The frame has an opaque origin and no storage, so the collector remembers where this reply stopped
-    # and the last chosen speed; a reopened reply resumes from there.
+    # The frame has an opaque origin and no storage, so the collector remembers where this reply stopped,
+    # the last chosen speed, and whether server-side synthesis is already done or in progress.
     'const go=()=>{if(pos&&a.readyState){a.currentTime=pos;pos=0}};'
-    'E&&fetch(E+"?id="+I).then(x=>x.json()).then(x=>{k=Math.max(0,R.indexOf(x.rate));rate();'
-    'if(x.at>1&&p.className){pos=x.at;if(!busy)idle();if(ready)go()}}).catch(()=>{});'
-    'const load=()=>{if(busy||!O)return;busy=true;g.disabled=true;'
-    'const est=Math.max(12,Math.min(35,Math.round(8+O.b.text.length/60))),t0=Date.now();'
-    'g.style.setProperty("--d",est+"s");g.style.setProperty("--w","0%");g.className="ld";'
-    'g.innerHTML="<span class=sp></span><span>"+W.l+"</span>";'
-    'requestAnimationFrame(()=>requestAnimationFrame(()=>g.style.setProperty("--w","92%")));'
-    't.textContent="0:00";const tm=setInterval(()=>{t.textContent=f((Date.now()-t0)/1000)},1000);'
-    'const end=()=>{clearInterval(tm);g.className="";g.style.removeProperty("--w");g.style.removeProperty("--d")};'
-    'a.src=SIL;a.play().then(()=>{if(!ready)a.pause()}).catch(()=>{});'
-    'fetch(O.u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(O.b)})'
+    'const endWait=()=>{clearInterval(tm);tm=0;g.className="";g.style.removeProperty("--w");g.style.removeProperty("--d")};'
+    'const startBar=(t0)=>{if(!O||g.className==="ld")return;'
+    'const est=Math.max(12,Math.min(35,Math.round(8+O.b.text.length/60)));'
+    'const el=Math.max(0,(Date.now()-t0)/1000),p0=Math.min(82,Math.round(el/est*92)),rem=Math.max(2,est-el);'
+    'g.style.setProperty("--d",rem.toFixed(1)+"s");g.style.setProperty("--w",p0+"%");g.className="ld";'
+    'requestAnimationFrame(()=>requestAnimationFrame(()=>g.style.setProperty("--w","92%")))};'
+    'const startWait=(t0)=>{startBar(t0);g.disabled=true;g.innerHTML="<span class=sp></span><span>"+W.l+"</span>";'
+    'const tick=()=>{t.textContent=f(Math.max(0,(Date.now()-t0)/1000))};tick();clearInterval(tm);tm=setInterval(tick,1000)};'
+    'const fetchAudio=(t0)=>{if(ready||inflight||!O)return inflight;'
+    'if(!synthAt)synthAt=t0||Date.now();if(!want&&t0)startBar(synthAt);'
+    'inflight=fetch(O.u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(O.b)})'
     '.then(x=>{if(!x.ok)throw 0;return x.blob()})'
-    '.then(b=>{end();a.src=URL.createObjectURL(b);ready=true;busy=false;g.disabled=false;rate();return a.play().catch(idle)})'
-    '.catch(()=>{end();t.textContent="";busy=false;g.disabled=false;g.textContent="▶\\uFE0E "+W.e})};'
-    'g.onclick=()=>ready?(a.paused?a.play():a.pause()):load();'
+    '.then(b=>{inflight=null;endWait();a.src=URL.createObjectURL(b);ready=true;rate();'
+    'if(want){want=false;g.disabled=false;return a.play().catch(idle)}idle()})'
+    '.catch(()=>{inflight=null;endWait();if(want){want=false;t.textContent="";g.disabled=false;g.textContent="▶\\uFE0E "+W.e}});'
+    'return inflight};'
+    'E&&fetch(E+"?id="+I).then(x=>x.json()).then(x=>{k=Math.max(0,R.indexOf(x.rate));rate();'
+    'if(x.at>1&&p.className){pos=x.at;if(!want)idle();if(ready)go()}'
+    'if(!ready&&O){if(x.ready)fetchAudio();else if(typeof x.synth_ago==="number"){synthAt=Date.now()-x.synth_ago*1000;fetchAudio(synthAt)}}'
+    '}).catch(()=>{});'
+    'const playClick=()=>{if(ready)return a.paused?a.play():a.pause();if(want||!O)return;want=true;'
+    'const t0=synthAt||(F?Math.min(Date.now(),M0):Date.now());synthAt=t0;startWait(t0);'
+    'a.src=SIL;a.play().then(()=>{if(!ready)a.pause()}).catch(()=>{});fetchAudio(t0)};'
+    'g.onclick=playClick;'
     'a.onplay=()=>{if(!ready)return;L("play",{by:U});U="user";p.className="";g.textContent="❚❚"};'
     'a.onpause=()=>{if(!ready)return;L("pause");g.textContent="▶\\uFE0E"};addEventListener("pagehide",()=>!ready||a.paused||L("leave"));'
     'a.onloadedmetadata=a.ontimeupdate=()=>{if(!ready)return;go();s.max=a.duration||1;s.value=a.currentTime;'
     't.textContent=p.className?f(a.duration||0):f(a.currentTime)+" / "+f(a.duration||0)};s.oninput=()=>{if(ready)a.currentTime=+s.value};'
     # Media keys and a "play/pause" gesture reach the reply through the app's media session; at the end it
     # rewinds and stays paused, so the session (and the gesture) survives to play it again.
-    'const M=navigator.mediaSession;if(M){M.setActionHandler("play",()=>ready?a.play():load());M.setActionHandler("pause",()=>ready&&a.pause());'
+    'const M=navigator.mediaSession;if(M){M.setActionHandler("play",playClick);M.setActionHandler("pause",()=>ready&&a.pause());'
     'M.setActionHandler("stop",()=>{if(!ready)return;a.pause();a.currentTime=0})}a.onended=()=>{if(!ready)return;L("ended");a.currentTime=0;a.pause()};L("shown",{fresh:F});'
+    # Fresh non-preloaded replies prefetch right after the button mounts (joining the server's background job).
+    '!ready&&F&&O&&(synthAt=Math.min(Date.now(),M0),fetchAudio(synthAt));'
     # Only an --autoplay reply starts by itself, and only when freshly made, not when the thread is reopened.
     '__AUTOPLAY__&&ready&&F&&(U="auto",a.play().catch(()=>{U="user";L("blocked")}))</script>'
 )
@@ -468,7 +479,7 @@ KARAOKE = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--last", action="store_true", help="speak the previous reply of this session")
-    parser.add_argument("--preload", action="store_true", help="synthesize audio now instead of waiting for a press")
+    parser.add_argument("--preload", action="store_true", help="wait for audio synthesis to finish and embed it in the player")
     parser.add_argument("--autoplay", action="store_true", help="start playing as soon as the reply appears (implies --preload)")
     parser.add_argument("--karaoke", action="store_true", help="show the whole reply and highlight the sentence being read (implies --preload)")
     parser.add_argument("--voice", default="sol", help="ChatGPT voice: arbor, sol, breeze, juniper, maple, vale, ... (default: sol)")
@@ -488,10 +499,6 @@ def main():
     thread_id = re.sub(r"[^A-Za-z0-9_.:-]", "", os.environ.get("T3CODE_THREAD_ID") or "")[:128]
     lazy_url = speak_url()
     preload = args.preload or args.autoplay or args.karaoke or not (ARBOR_KEY and lazy_url)
-    auto_preloaded = False
-    if not preload and recent_thread_play(thread_id):
-        preload = True
-        auto_preloaded = True
     os.makedirs(OUT_DIR, exist_ok=True)
 
     if preload:
@@ -503,13 +510,14 @@ def main():
         with open(path, "wb") as f:
             f.write(PNG_SIGNATURE + audio)
         ondemand = "null"
-        reason = " (auto-preloaded: recent play in thread)" if auto_preloaded else ""
-        NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s{reason}")
+        NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s")
     else:
-        audio, engine, path = b"", "on-demand", ""
+        audio, engine, path = b"", "async", ""
         sig = sign_request(reply_id, args.voice, text)
-        ondemand = script_json({"u": lazy_url, "b": {"id": reply_id, "voice": args.voice, "text": text, "sig": sig}})
-        NOTES.append(f"on-demand ({args.voice}), {len(text)} chars, ready in {time.time() - started:.1f}s")
+        body = {"id": reply_id, "voice": args.voice, "text": text, "sig": sig}
+        kickoff_speak(lazy_url, body)
+        ondemand = script_json({"u": lazy_url, "b": body})
+        NOTES.append(f"async ({args.voice}), {len(text)} chars, queued in {time.time() - started:.1f}s")
 
     player = PLAYER.replace("__AUTOPLAY__", str(int(args.autoplay)))
     player = player.replace("__ID__", reply_id).replace("__THREAD__", thread_id)

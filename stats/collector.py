@@ -37,6 +37,7 @@ FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh", "thread"}
 _log_lock = threading.Lock()
 _synth_guard = threading.Lock()
 _synth_locks = {}
+_synth_started = {}
 _reply_thread = {}
 _thread_last_play = {}
 
@@ -99,7 +100,13 @@ def get_or_synthesize(reply_id, voice, text):
             if os.path.exists(cache_path):
                 with open(cache_path, "rb") as f:
                     return f.read(), "cache", True
-            audio, engine = synthesize(text, voice)
+            with _synth_guard:
+                _synth_started[reply_id] = time.time()
+            try:
+                audio, engine = synthesize(text, voice)
+            finally:
+                with _synth_guard:
+                    _synth_started.pop(reply_id, None)
             os.makedirs(CACHE_DIR, exist_ok=True)
             tmp = f"{cache_path}.{threading.get_ident()}.tmp"
             with open(tmp, "wb") as f:
@@ -112,6 +119,20 @@ def get_or_synthesize(reply_id, voice, text):
             entry[1] -= 1
             if entry[1] == 0:
                 _synth_locks.pop(reply_id, None)
+
+
+def run_background_synth(reply_id, voice, text):
+    """Synthesize in a background thread after POST /speak?async=1 returns 202."""
+    started = time.time()
+    try:
+        _, engine, cached = get_or_synthesize(reply_id, voice, text)
+    except SystemExit:
+        return
+    if not cached:
+        append_event({
+            "id": reply_id, "e": "synth", "engine": engine, "voice": voice,
+            "ms": int((time.time() - started) * 1000), "time": time.time(),
+        })
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -153,7 +174,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"played_ago": round(time.time() - last, 1) if last else None})
             return
         reply_id = params.get("id", [""])[0]
-        state = {"at": 0, "rate": 1}
+        state = {"at": 0, "rate": 1, "ready": False, "synth_ago": None}
+        if re.fullmatch(r"[0-9a-f]{12}", reply_id):
+            if os.path.exists(os.path.join(CACHE_DIR, f"{reply_id}.mp3")):
+                state["ready"] = True
+            else:
+                with _synth_guard:
+                    started = _synth_started.get(reply_id)
+                if started:
+                    state["synth_ago"] = round(max(0.0, time.time() - started), 1)
         try:
             with open(STATS_FILE) as f:
                 for line in f:
@@ -227,6 +256,15 @@ class Handler(BaseHTTPRequestHandler):
         expected = sign_request(reply_id, voice, text, ARBOR_KEY)
         if not hmac.compare_digest(expected, sig):
             self.send_json(403, {"error": "invalid signature"})
+            return
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if params.get("async") == ["1"]:
+            cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+            if not os.path.exists(cache_path):
+                threading.Thread(
+                    target=run_background_synth, args=(reply_id, voice, text), daemon=True
+                ).start()
+            self.send_json(202, {"queued": True, "id": reply_id})
             return
         started = time.time()
         try:

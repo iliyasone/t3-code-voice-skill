@@ -16,11 +16,12 @@ passes the script's output to T3's `html_render` tool. The script:
 
 1. Removes everything that sounds bad when read aloud: Markdown markup, code
    blocks, URLs and file paths.
-2. By default (when an on-demand synthesis endpoint and key are configured),
-   prints the player immediately with a signed payload; speech is synthesized
-   only when the user presses Play. If there was playback in the same thread
-   within the last 5 minutes, or with `--preload` (`--autoplay` / `--karaoke`,
-   or with no remote endpoint), it synthesizes speech upfront.
+2. By default (when a remote synthesis endpoint and key are configured), kicks
+   off synthesis on the server in the background and prints the player
+   immediately so the agent does not wait; the player fetches the audio right
+   after it appears (and resumes without restarting if the chat is switched).
+   With `--preload` (or `--autoplay` / `--karaoke`, or with no remote endpoint),
+   the script waits for synthesis to finish and embeds the audio directly.
    Each agent has its own voice: Claude Opus speaks with `cove`, Claude Fable
    with `ember`, Codex with `arbor`, Gemini with `spruce`.
 3. For preloaded replies, saves the MP3 behind a PNG signature with a `.png`
