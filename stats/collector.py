@@ -6,10 +6,11 @@ blocked, rate) to POST /stats; this server appends them to the same JSON Lines
 file where speak.py logs every voiced reply. GET /stats?id=... tells a reopened
 player where it stopped and which speed was chosen last.
 
-For replies rendered without --preload, the player sends a signed POST /speak
-request when the user presses Play. This server verifies the HMAC signature
-against ~/.config/t3-voice/arbor-key, serves a cached MP3 if present, or
-synthesizes it locally via arbor-tts (with Google Translate fallback).
+For replies rendered without --preload, speak.py kicks off synthesis via
+POST /speak?async=1 and the player fetches the MP3 via a signed, cacheable
+GET /speak?id=<id>&s=<sig> (so Chromium caches it locally on disk across
+chat closes and restarts). When not yet cached on the server, the player
+triggers POST /speak?ensure=1 and then fetches via GET /speak.
 """
 
 import glob
@@ -25,7 +26,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "skill"))
-from speak import ARBOR_KEY, OUT_DIR, sign_request, synthesize  # noqa: E402
+from speak import ARBOR_KEY, OUT_DIR, sign_audio, sign_request, synthesize  # noqa: E402
 
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 CACHE_DIR = os.path.join(OUT_DIR, "ondemand")
@@ -37,15 +38,36 @@ FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh", "thread"}
 
 _log_lock = threading.Lock()
 _synth_guard = threading.Lock()
-_synth_locks = {}
-_content_started = {}
+_active_jobs = {}
 _reply_ckey = {}
 _reply_thread = {}
 _thread_last_play = {}
+_reply_at = {}
+_last_rate = 1
 
 
-def load_thread_activity():
-    """Seed per-thread last playback times from the existing log."""
+def update_state(event):
+    """Apply one log event to the in-memory playback state (caller holds _log_lock or runs at startup)."""
+    global _last_rate
+    ev = event.get("e")
+    rid = event.get("id")
+    tid = event.get("thread")
+    if ev == "made" and rid and tid:
+        _reply_thread[rid] = tid
+    if ev in PLAY_EVENTS:
+        tid = tid or _reply_thread.get(rid)
+        if tid:
+            ts = event.get("time") or 0
+            if ts > _thread_last_play.get(tid, 0):
+                _thread_last_play[tid] = ts
+    if ev in ("rate", "pause", "leave", "ended") and event.get("rate"):
+        _last_rate = event["rate"]
+    if rid and ev in ("pause", "leave", "ended"):
+        _reply_at[rid] = 0 if ev == "ended" else (event.get("at") or 0)
+
+
+def load_state():
+    """Seed in-memory playback state and per-thread activity from the existing log."""
     try:
         with open(STATS_FILE) as f:
             for line in f:
@@ -53,17 +75,7 @@ def load_thread_activity():
                     event = json.loads(line)
                 except ValueError:
                     continue
-                ev = event.get("e")
-                rid = event.get("id")
-                tid = event.get("thread")
-                if ev == "made" and rid and tid:
-                    _reply_thread[rid] = tid
-                elif ev in PLAY_EVENTS:
-                    tid = tid or _reply_thread.get(rid)
-                    if tid:
-                        ts = event.get("time") or 0
-                        if ts > _thread_last_play.get(tid, 0):
-                            _thread_last_play[tid] = ts
+                update_state(event)
     except OSError:
         pass
 
@@ -72,10 +84,7 @@ def append_event(event):
     with _log_lock:
         with open(STATS_FILE, "a") as f:
             f.write(json.dumps(event) + "\n")
-        if event.get("e") in PLAY_EVENTS:
-            tid = event.get("thread") or _reply_thread.get(event.get("id"))
-            if tid:
-                _thread_last_play[tid] = event["time"]
+        update_state(event)
 
 
 def prune_cache():
@@ -96,7 +105,7 @@ def write_cache_file(path, audio):
     os.replace(tmp, path)
 
 
-def link_or_write_cache(src, dst, audio):
+def link_or_write_cache(src, dst, audio=None):
     os.makedirs(CACHE_DIR, exist_ok=True)
     tmp = f"{dst}.{threading.get_ident()}.tmp"
     try:
@@ -107,70 +116,81 @@ def link_or_write_cache(src, dst, audio):
             os.unlink(tmp)
         except OSError:
             pass
+        if audio is None:
+            with open(src, "rb") as f:
+                audio = f.read()
         write_cache_file(dst, audio)
 
 
-def get_or_synthesize(reply_id, voice, text):
-    """Return (audio_bytes, engine, cached) for a verified /speak request.
+def run_synth_job(reply_id, voice, text, ckey, job):
+    """Run one deduplicated synthesis job and wake all waiting GET/POST requests."""
+    cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+    content_path = os.path.join(CACHE_DIR, f"c-{ckey}.mp3")
+    started = job["started"]
+    try:
+        audio, engine = synthesize(text, voice)
+        write_cache_file(cache_path, audio)
+        if not engine.startswith("google"):
+            link_or_write_cache(cache_path, content_path, audio)
+        with _synth_guard:
+            for rid in list(job["ids"]):
+                if rid == reply_id:
+                    continue
+                dst = os.path.join(CACHE_DIR, f"{rid}.mp3")
+                if not os.path.exists(dst):
+                    if os.path.exists(content_path):
+                        link_or_write_cache(content_path, dst, audio)
+                    else:
+                        write_cache_file(dst, audio)
+            job["engine"] = engine
+            _active_jobs.pop(ckey, None)
+            for rid in job["ids"]:
+                if _reply_ckey.get(rid) == ckey:
+                    _reply_ckey.pop(rid, None)
+            job["done"].set()
+        append_event({
+            "id": reply_id, "e": "synth", "engine": engine, "voice": voice,
+            "ms": int((time.time() - started) * 1000), "time": time.time(),
+        })
+        prune_cache()
+    except (Exception, SystemExit) as error:
+        with _synth_guard:
+            job["error"] = str(error)
+            _active_jobs.pop(ckey, None)
+            for rid in job["ids"]:
+                if _reply_ckey.get(rid) == ckey:
+                    _reply_ckey.pop(rid, None)
+            job["done"].set()
 
-    Deduplicates concurrent and repeated synthesis by (voice, text) so identical
-    replies with different reply_ids reuse one ChatGPT call and one cached MP3.
+
+def ensure_job(reply_id, voice, text):
+    """Return (ready_on_disk, active_job) for a verified /speak request.
+
+    Deduplicates concurrent and repeated synthesis by (voice, text) and registers
+    the in-flight job synchronously before starting the background thread so an
+    immediate GET /speak joins it with no race window.
     """
     cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
     ckey = hashlib.sha256(f"{voice}\n{text}".encode()).hexdigest()[:16]
     content_path = os.path.join(CACHE_DIR, f"c-{ckey}.mp3")
     with _synth_guard:
-        entry = _synth_locks.get(ckey)
-        if entry is None:
-            entry = [threading.Lock(), 0, set()]
-            _synth_locks[ckey] = entry
-        entry[1] += 1
-        entry[2].add(reply_id)
+        if os.path.exists(cache_path):
+            return True, None
+        if os.path.exists(content_path):
+            link_or_write_cache(content_path, cache_path)
+            return True, None
+        job = _active_jobs.get(ckey)
+        if job is not None:
+            job["ids"].add(reply_id)
+            _reply_ckey[reply_id] = ckey
+            return False, job
+        job = {"done": threading.Event(), "started": time.time(), "ids": {reply_id}, "error": None, "engine": None}
+        _active_jobs[ckey] = job
         _reply_ckey[reply_id] = ckey
-    try:
-        with entry[0]:
-            if os.path.exists(cache_path):
-                with open(cache_path, "rb") as f:
-                    return f.read(), "cache", True
-            if os.path.exists(content_path):
-                with open(content_path, "rb") as f:
-                    audio = f.read()
-                link_or_write_cache(content_path, cache_path, audio)
-                return audio, "cache", True
-            with _synth_guard:
-                _content_started[ckey] = time.time()
-            try:
-                audio, engine = synthesize(text, voice)
-            finally:
-                with _synth_guard:
-                    _content_started.pop(ckey, None)
-            write_cache_file(cache_path, audio)
-            if not engine.startswith("google"):
-                link_or_write_cache(cache_path, content_path, audio)
-            prune_cache()
-            return audio, engine, False
-    finally:
-        with _synth_guard:
-            entry[1] -= 1
-            if entry[1] == 0:
-                _synth_locks.pop(ckey, None)
-                for rid in entry[2]:
-                    if _reply_ckey.get(rid) == ckey:
-                        _reply_ckey.pop(rid, None)
-
-
-def run_background_synth(reply_id, voice, text):
-    """Synthesize in a background thread after POST /speak?async=1 returns 202."""
-    started = time.time()
-    try:
-        _, engine, cached = get_or_synthesize(reply_id, voice, text)
-    except SystemExit:
-        return
-    if not cached:
-        append_event({
-            "id": reply_id, "e": "synth", "engine": engine, "voice": voice,
-            "ms": int((time.time() - started) * 1000), "time": time.time(),
-        })
+    threading.Thread(
+        target=run_synth_job, args=(reply_id, voice, text, ckey, job), daemon=True
+    ).start()
+    return False, job
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -203,8 +223,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        """Return saved player state (?id=) or seconds since last playback in a thread (?thread=)."""
-        params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        """Serve cached audio (GET /speak?id=&s=), saved player state (?id=), or thread activity (?thread=)."""
+        parsed = urllib.parse.urlsplit(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/speak":
+            self.handle_speak_get(params)
+            return
         if "thread" in params:
             tid = params["thread"][0]
             with _log_lock:
@@ -212,27 +236,56 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"played_ago": round(time.time() - last, 1) if last else None})
             return
         reply_id = params.get("id", [""])[0]
-        state = {"at": 0, "rate": 1, "ready": False, "synth_ago": None}
+        with _log_lock:
+            state = {
+                "at": _reply_at.get(reply_id, 0),
+                "rate": _last_rate,
+                "ready": False,
+                "synth_ago": None,
+            }
         if re.fullmatch(r"[0-9a-f]{12}", reply_id):
             if os.path.exists(os.path.join(CACHE_DIR, f"{reply_id}.mp3")):
                 state["ready"] = True
             else:
                 with _synth_guard:
                     ckey = _reply_ckey.get(reply_id)
-                    started = _content_started.get(ckey) if ckey else None
+                    job = _active_jobs.get(ckey) if ckey else None
+                    started = job["started"] if job else None
                 if started:
                     state["synth_ago"] = round(max(0.0, time.time() - started), 1)
-        try:
-            with open(STATS_FILE) as f:
-                for line in f:
-                    event = json.loads(line)
-                    if event.get("rate") and event["e"] in ("rate", "pause", "leave", "ended"):
-                        state["rate"] = event["rate"]
-                    if event.get("id") == reply_id and event["e"] in ("pause", "leave", "ended"):
-                        state["at"] = 0 if event["e"] == "ended" else event.get("at") or 0
-        except (OSError, ValueError):
-            pass
         self.send_json(200, state)
+
+    def handle_speak_get(self, params):
+        if not ARBOR_KEY:
+            self.send_json(503, {"error": "on-demand synthesis is not configured"})
+            return
+        reply_id = params.get("id", [""])[0]
+        sig = params.get("s", [""])[0]
+        if not re.fullmatch(r"[0-9a-f]{12}", reply_id) or not sig:
+            self.send_json(400, {"error": "missing or invalid fields"})
+            return
+        expected = sign_audio(reply_id, ARBOR_KEY)
+        if not hmac.compare_digest(expected, sig):
+            self.send_json(403, {"error": "invalid signature"})
+            return
+        cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+        with _synth_guard:
+            if os.path.exists(cache_path):
+                job = None
+            else:
+                ckey = _reply_ckey.get(reply_id)
+                job = _active_jobs.get(ckey) if ckey else None
+        if job is not None:
+            job["done"].wait(timeout=610)
+        if os.path.exists(cache_path):
+            with open(cache_path, "rb") as f:
+                audio = f.read()
+            self.send_bytes(200, audio, "audio/mpeg", {"Cache-Control": f"private, max-age={CACHE_TTL}, immutable"})
+            return
+        if job is not None:
+            self.send_json(502, {"error": job.get("error") or "synthesis failed"})
+            return
+        self.send_json(404, {"error": "not cached"})
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -297,26 +350,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(403, {"error": "invalid signature"})
             return
         params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        ready, job = ensure_job(reply_id, voice, text)
         if params.get("async") == ["1"]:
-            cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
-            if not os.path.exists(cache_path):
-                threading.Thread(
-                    target=run_background_synth, args=(reply_id, voice, text), daemon=True
-                ).start()
-            self.send_json(202, {"queued": True, "id": reply_id})
+            self.send_json(202, {"queued": not ready, "ready": ready, "id": reply_id})
             return
-        started = time.time()
-        try:
-            audio, engine, cached = get_or_synthesize(reply_id, voice, text)
-        except SystemExit as error:
-            self.send_json(502, {"error": str(error)})
+        if job is not None:
+            job["done"].wait(timeout=610)
+        cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+        if not os.path.exists(cache_path):
+            self.send_json(502, {"error": (job or {}).get("error") or "synthesis failed"})
             return
-        if not cached:
-            append_event({
-                "id": reply_id, "e": "synth", "engine": engine, "voice": voice,
-                "ms": int((time.time() - started) * 1000), "time": time.time(),
-            })
-        self.send_bytes(200, audio, "audio/mpeg", {"Cache-Control": f"private, max-age={CACHE_TTL}"})
+        if params.get("ensure") == ["1"]:
+            self.send_json(200, {"ready": True})
+            return
+        with open(cache_path, "rb") as f:
+            audio = f.read()
+        self.send_bytes(200, audio, "audio/mpeg", {"Cache-Control": f"private, max-age={CACHE_TTL}, immutable"})
 
     def log_message(self, *args):
         pass
@@ -328,5 +377,5 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     os.makedirs(os.path.dirname(STATS_FILE), exist_ok=True)
-    load_thread_activity()
+    load_state()
     Server(("127.0.0.1", int(os.environ.get("PORT", 8812))), Handler).serve_forever()

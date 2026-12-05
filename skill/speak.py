@@ -280,6 +280,12 @@ def sign_request(reply_id, voice, text, key=None):
     return hmac.new(secret, f"{reply_id}\n{voice}\n{text}".encode(), hashlib.sha256).hexdigest()
 
 
+def sign_audio(reply_id, key=None):
+    """HMAC-SHA256 over reply_id so the player can fetch cached MP3 via a cacheable GET."""
+    secret = (ARBOR_KEY if key is None else key).encode()
+    return hmac.new(secret, f"audio\n{reply_id}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
 def script_json(value):
     """JSON safe to embed inside an inline <script> tag."""
     return (
@@ -316,8 +322,9 @@ PLAYER = (
     '#p button{position:relative;overflow:hidden;flex:none;display:inline-flex;align-items:center;gap:6px;height:32px;'
     'border:1px solid var(--border);border-radius:16px;background:var(--secondary);color:var(--secondary-foreground);'
     'font:inherit;cursor:pointer;padding:0 12px}#p button:disabled{cursor:wait}#r{min-width:52px;justify-content:center}'
-    '#g.ld::before{content:"";position:absolute;inset:0;width:var(--w,0%);background:color-mix(in srgb,var(--primary) 18%,transparent);'
-    'transition:width var(--d,20s) cubic-bezier(.15,.75,.3,1);pointer-events:none}#g>*{position:relative}'
+    '#g.ld::before{content:"";position:absolute;inset:0;width:0%;background:color-mix(in srgb,var(--primary) 18%,transparent);'
+    'animation:ld var(--d,20s) cubic-bezier(.15,.75,.3,1) var(--o,0s) forwards;pointer-events:none}#g>*{position:relative}'
+    '@keyframes ld{from{width:0%}to{width:92%}}'
     '#s{flex:1;min-width:40px;accent-color:var(--primary)}#t{flex:none;color:var(--muted-foreground);font-variant-numeric:tabular-nums}'
     '#p.c #s,#p.c #r{display:none}'
     '.sp{width:12px;height:12px;border:1.5px solid currentColor;border-top-color:transparent;border-radius:50%;animation:sp 2.6s linear infinite}'
@@ -325,10 +332,10 @@ PLAYER = (
     '<div id=p class=c><button id=g>▶&#xFE0E;</button><input id=s type=range min=0 max=1 step=any value=0>'
     '<span id=t></span><button id=r>1×</button></div><audio id=a preload=metadata></audio><script>'
     'const RU=/^ru\\b/i.test((navigator.languages&&navigator.languages[0])||navigator.language||"");'
-    'const W=RU?{p:"Прослушать",r:"Продолжить",l:"Озвучиваю…",e:"Повторить"}:{p:"Listen",r:"Resume",l:"Generating…",e:"Retry"};'
+    'const W=RU?{p:"Прослушать",r:"Продолжить",l:"Озвучиваю…",d:"Загружаю…",e:"Повторить"}:{p:"Listen",r:"Resume",l:"Generating…",d:"Loading…",e:"Retry"};'
     'const S="__PATH__",O=__ONDEMAND__;'
     'const SIL="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";'
-    'let ready=false,inflight=null,want=false,tm=0,synthAt=0;'
+    'let ready=false,inflight=null,want=false,needSynth=false,srvReady=false,statsDone=false,tm=0,bt=0,wt=0,synthAt=0;'
     'if(S){const b=atob(S.slice(S.indexOf(",")+1));'
     'a.src=URL.createObjectURL(new Blob([Uint8Array.from(b,c=>c.charCodeAt(0)).slice(8)],{type:"audio/mpeg"}));ready=true}'
     'const R=[1,1.25,1.5,1.75,2],f=x=>(x/60|0)+":"+String(x%60|0).padStart(2,"0");'
@@ -340,32 +347,50 @@ PLAYER = (
     'd:Math.round((a.duration||0)*10)/10,rate:R[k],dev:/Mobi|Android/i.test(navigator.userAgent)?"phone":"desktop",'
     '...(H?{thread:H}:{}),...x}))}catch(_){}};'
     'r.onclick=()=>{k=(k+1)%R.length;rate();L("rate")};'
-    # The frame has an opaque origin and no storage, so the collector remembers where this reply stopped,
-    # the last chosen speed, and whether server-side synthesis is already done or in progress.
+    # The frame has an opaque origin and no JS storage, so the collector remembers playback state while
+    # the browser HTTP disk cache stores audio fetched via GET /speak across chat closes and restarts.
     'const go=()=>{if(pos&&a.readyState){a.currentTime=pos;pos=0}};'
-    'const endWait=()=>{clearInterval(tm);tm=0;g.className="";g.style.removeProperty("--w");g.style.removeProperty("--d")};'
-    'const startBar=(t0)=>{if(!O||g.className==="ld")return;'
-    'const est=Math.min(90,Math.round(16+O.b.text.length/75));'
-    'const el=Math.max(0,(Date.now()-t0)/1000),p0=Math.min(82,Math.round(el/est*92)),rem=Math.max(2,est-el);'
-    'g.style.setProperty("--d",rem.toFixed(1)+"s");g.style.setProperty("--w",p0+"%");g.className="ld";'
-    'requestAnimationFrame(()=>requestAnimationFrame(()=>g.style.setProperty("--w","92%")))};'
-    'const startWait=(t0)=>{startBar(t0);g.disabled=true;g.innerHTML="<span class=sp></span><span>"+W.l+"</span>";'
-    'const tick=()=>{t.textContent=f(Math.max(0,(Date.now()-t0)/1000))};tick();clearInterval(tm);tm=setInterval(tick,1000)};'
-    'const fetchAudio=(t0)=>{if(ready||inflight||!O)return inflight;'
-    'if(!synthAt)synthAt=t0||Date.now();if(!want&&t0)startBar(synthAt);'
-    'inflight=fetch(O.u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(O.b)})'
-    '.then(x=>{if(!x.ok)throw 0;return x.blob()})'
-    '.then(b=>{inflight=null;endWait();a.src=URL.createObjectURL(b);ready=true;rate();'
-    'if(want){want=false;g.disabled=false;return a.play().catch(idle)}idle()})'
+    'const est=O?Math.min(90,Math.round(16+O.b.text.length/75)):20;'
+    'const endWait=()=>{clearTimeout(bt);bt=0;clearTimeout(wt);wt=0;clearInterval(tm);tm=0;'
+    'g.className="";g.style.removeProperty("--o");g.style.removeProperty("--d")};'
+    'const showBar=(t0,rst)=>{if(!O)return;if(g.className==="ld"&&!rst)return;'
+    'const el=Math.max(0,(Date.now()-t0)/1000);'
+    'if(rst&&g.className==="ld"){g.className="";void g.offsetWidth}'
+    'g.style.setProperty("--d",est+"s");g.style.setProperty("--o",(-el).toFixed(2)+"s");g.className="ld"};'
+    'const startWait=(t0,dl)=>{clearTimeout(bt);bt=0;clearTimeout(wt);wt=0;clearInterval(tm);tm=0;g.disabled=true;'
+    'if(dl){const sw=g.className==="ld",d=()=>{if(want&&!ready){g.innerHTML="<span class=sp></span><span>"+W.d+"</span>";t.textContent=""}};'
+    'g.className="";sw?d():wt=setTimeout(d,120);return}'
+    'showBar(t0,true);g.innerHTML="<span class=sp></span><span>"+W.l+"</span>";'
+    'const tick=()=>{t.textContent=f(Math.max(0,(Date.now()-synthAt)/1000))};tick();tm=setInterval(tick,1000)};'
+    'const playReady=()=>{const run=()=>{rate();'
+    'if(pos&&!a.readyState)return new Promise(r=>a.addEventListener("loadedmetadata",r,{once:true})).then(()=>{go();return a.play().catch(idle)});'
+    'go();return a.play().catch(idle)};'
+    'return statsDone||!p.className?run():Promise.race([statsP,new Promise(r=>setTimeout(r,800))]).then(run)};'
+    'const getAudio=()=>fetch(O.g).then(x=>{if(x.ok)return x.blob();if(x.status===404)return null;throw 0});'
+    'const loadAudio=(t0,synth)=>{if(ready||!O)return;if(inflight){if(synth)needSynth=true;return inflight}'
+    'if(t0&&!synthAt)synthAt=t0;needSynth=!!synth;'
+    'if(!want&&t0){clearTimeout(bt);bt=setTimeout(()=>{if(!ready&&inflight&&!srvReady)showBar(synthAt)},150)}'
+    'inflight=getAudio().then(b=>{if(b)return b;if(!needSynth&&!want)return null;'
+    'if(!synthAt)synthAt=Date.now();if(want)startWait(synthAt,false);else showBar(synthAt);'
+    'return fetch(O.u+(O.u.includes("?")?"&":"?")+"ensure=1",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(O.b)})'
+    '.then(x=>{if(!x.ok)throw 0;return getAudio().then(b2=>{if(!b2)throw 0;return b2})})})'
+    '.then(b=>{inflight=null;endWait();if(!b){idle();return}a.src=URL.createObjectURL(b);ready=true;rate();'
+    'if(want){want=false;g.disabled=false;return playReady()}idle()})'
     '.catch(()=>{inflight=null;endWait();if(want){want=false;t.textContent="";g.disabled=false;g.textContent="▶\\uFE0E "+W.e}});'
     'return inflight};'
-    'E&&fetch(E+"?id="+I).then(x=>x.json()).then(x=>{k=Math.max(0,R.indexOf(x.rate));rate();'
+    'const statsP=E?fetch(E+"?id="+I).then(x=>x.json()).then(x=>{statsDone=true;srvReady=!!x.ready;'
+    'k=Math.max(0,R.indexOf(x.rate));rate();'
     'if(x.at>1&&p.className){pos=x.at;if(!want)idle();if(ready)go()}'
-    'if(!ready&&O){if(x.ready)fetchAudio();else if(typeof x.synth_ago==="number"){synthAt=Date.now()-x.synth_ago*1000;fetchAudio(synthAt)}}'
-    '}).catch(()=>{});'
-    'const playClick=()=>{if(ready)return a.paused?a.play():a.pause();if(want||!O)return;want=true;'
-    'const t0=synthAt||(F?Math.min(Date.now(),M0):Date.now());synthAt=t0;startWait(t0);'
-    'a.src=SIL;a.play().then(()=>{if(!ready)a.pause()}).catch(()=>{});fetchAudio(t0)};'
+    'if(!ready&&O){if(x.ready){if(want&&g.className==="ld")startWait(0,true);if(want||x.at>1||Date.now()-M0<18e5)loadAudio(0,false)}'
+    'else if(typeof x.synth_ago==="number"){const t0=Date.now()-x.synth_ago*1000,dr=!synthAt||Math.abs(t0-synthAt)>1500;'
+    'if(dr)synthAt=t0;if(want){if(dr||g.className!=="ld")startWait(synthAt,false)}'
+    'else{if(dr&&g.className==="ld")showBar(synthAt,true);loadAudio(synthAt,false)}}}'
+    '}).catch(()=>{statsDone=true}):(statsDone=true,Promise.resolve());'
+    'const playClick=()=>{if(ready)return a.paused?playReady():a.pause();if(want||!O)return;want=true;'
+    'const dl=srvReady||(!statsDone&&!F);'
+    'const t0=synthAt||(F&&O.q?Math.min(Date.now(),M0):Date.now());'
+    'if(!dl)synthAt=t0;startWait(t0,dl);'
+    'a.src=SIL;a.play().then(()=>{if(!ready)a.pause()}).catch(()=>{});loadAudio(dl?0:t0,true)};'
     'g.onclick=playClick;'
     'a.onplay=()=>{if(!ready)return;L("play",{by:U});U="user";p.className="";g.textContent="❚❚"};'
     'a.onpause=()=>{if(!ready)return;L("pause");g.textContent="▶\\uFE0E"};addEventListener("pagehide",()=>!ready||a.paused||L("leave"));'
@@ -375,8 +400,8 @@ PLAYER = (
     # rewinds and stays paused, so the session (and the gesture) survives to play it again.
     'const M=navigator.mediaSession;if(M){M.setActionHandler("play",playClick);M.setActionHandler("pause",()=>ready&&a.pause());'
     'M.setActionHandler("stop",()=>{if(!ready)return;a.pause();a.currentTime=0})}a.onended=()=>{if(!ready)return;L("ended");a.currentTime=0;a.pause()};L("shown",{fresh:F});'
-    # Fresh non-preloaded replies prefetch right after the button mounts (joining the server's background job).
-    '!ready&&F&&O&&(synthAt=Math.min(Date.now(),M0),fetchAudio(synthAt));'
+    # Fresh non-preloaded replies prefetch right after the button mounts (joining the server's background job or hitting browser disk cache).
+    '!ready&&F&&O&&O.q&&(synthAt=Math.min(Date.now(),M0),loadAudio(synthAt,false));'
     # Only an --autoplay reply starts by itself, and only when freshly made, not when the thread is reopened.
     '__AUTOPLAY__&&ready&&F&&(U="auto",a.play().catch(()=>{U="user";L("blocked")}))</script>'
 )
@@ -516,10 +541,11 @@ def main():
         sig = sign_request(reply_id, args.voice, text)
         body = {"id": reply_id, "voice": args.voice, "text": text, "sig": sig}
         delegated = thread_id.startswith("thread:delegated-task:")
-        if not delegated:
-            kickoff_speak(lazy_url, body)
-        ondemand = script_json({"u": lazy_url, "b": body})
-        state = "on-demand (delegated)" if delegated else "queued"
+        queued = False if delegated else kickoff_speak(lazy_url, body)
+        sep = "&" if "?" in lazy_url else "?"
+        audio_url = f"{lazy_url}{sep}id={reply_id}&s={sign_audio(reply_id)}"
+        ondemand = script_json({"u": lazy_url, "g": audio_url, "q": int(queued), "b": body})
+        state = "on-demand (delegated)" if delegated else ("queued" if queued else "on-demand")
         NOTES.append(f"async ({args.voice}), {len(text)} chars, {state} in {time.time() - started:.1f}s")
 
     player = PLAYER.replace("__AUTOPLAY__", str(int(args.autoplay)))
