@@ -345,7 +345,7 @@ PLAYER = (
     'const go=()=>{if(pos&&a.readyState){a.currentTime=pos;pos=0}};'
     'const endWait=()=>{clearInterval(tm);tm=0;g.className="";g.style.removeProperty("--w");g.style.removeProperty("--d")};'
     'const startBar=(t0)=>{if(!O||g.className==="ld")return;'
-    'const est=Math.max(12,Math.min(35,Math.round(8+O.b.text.length/60)));'
+    'const est=Math.min(90,Math.round(16+O.b.text.length/75));'
     'const el=Math.max(0,(Date.now()-t0)/1000),p0=Math.min(82,Math.round(el/est*92)),rem=Math.max(2,est-el);'
     'g.style.setProperty("--d",rem.toFixed(1)+"s");g.style.setProperty("--w",p0+"%");g.className="ld";'
     'requestAnimationFrame(()=>requestAnimationFrame(()=>g.style.setProperty("--w","92%")))};'
