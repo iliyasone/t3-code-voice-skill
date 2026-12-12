@@ -152,7 +152,12 @@ def chatgpt(text, voice):
         except http.client.IncompleteRead as error:  # ChatGPT reset the audio stream midway; usually one-off
             if attempt:
                 raise SystemExit(f"arbor-tts failed: {error}")
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError) as error:
+        except urllib.error.URLError as error:
+            if not attempt and isinstance(error.reason, ConnectionRefusedError):
+                time.sleep(3)
+                continue
+            raise SystemExit(f"arbor-tts failed: {error}")
+        except (http.client.HTTPException, TimeoutError) as error:
             raise SystemExit(f"arbor-tts failed: {error}")
     if not audio:
         raise SystemExit("arbor-tts returned no audio")
