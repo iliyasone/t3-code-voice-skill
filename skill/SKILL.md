@@ -27,7 +27,7 @@ Paths, URLs and code blocks are not read aloud, so write files as named links:
      `html_preview`), and:
 
      ```html
-     <script src="<speak-url>?player=1" data-id="<id>"></script>
+     <script src="<speak-url>?player=2" data-id="<id>"></script>
      ```
 
    Alternatively (or when using `--preload`, `--autoplay`, `--karaoke`, or no

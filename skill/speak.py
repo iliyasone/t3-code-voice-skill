@@ -653,7 +653,7 @@ def main():
                 print(f"t3-voice: {NOTES[-1]}")
                 return
             sep = "&" if "?" in lazy_url else "?"
-            print(f'<script src="{lazy_url}{sep}player=1" data-id="{reply_id}"></script>')
+            print(f'<script src="{lazy_url}{sep}player=2" data-id="{reply_id}"></script>')
             notes = "\n".join(NOTES).replace("--", "—")
             print(f"<!-- t3-voice: {notes} -->")
             return
