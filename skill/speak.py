@@ -17,23 +17,14 @@ html_render only inlines local files that look like images, and the player
 strips the signature again before playback.
 """
 
-import argparse
-import concurrent.futures
-import glob
 import hashlib
 import hmac
-import html
-import http.client
 import json
 import os
 import re
-import subprocess
+import socket
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
 
 REPAIR_WEBHOOK_FILE = os.path.expanduser("~/.config/t3-voice/repair-webhook")
 REPAIR_COOLDOWN = 3 * 3600  # one repair thread at a time is enough; it may take a while
@@ -41,6 +32,7 @@ OUT_DIR = os.path.expanduser("~/.cache/t3-voice")
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 NOTES = []  # status lines for the agent, printed as an HTML comment after the player
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+VALID_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 
 def config(name, default=""):
@@ -60,6 +52,8 @@ GOOGLE_MAX_CHARS = 190  # translate_tts rejects requests over ~200 characters
 GOOGLE_TEMPO = 1.25  # Ilias listens to the Google voice sped up; ffmpeg applies it (translate_tts ignores ttsspeed)
 def last_reply():
     """Final text of the previous completed turn in this Claude Code session."""
+    import glob
+
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if not session:
         sys.exit("--last needs CLAUDE_CODE_SESSION_ID (Claude Code only); pipe the text instead")
@@ -139,6 +133,10 @@ def speakable(md):
 
 def chatgpt(text, voice):
     """ChatGPT Read Aloud voice from the local arbor-tts service; it writes numbers out as words first."""
+    import http.client
+    import urllib.error
+    import urllib.request
+
     body = {"input": text, "voice": voice, "spell_numbers": True}
     headers = {"Content-Type": "application/json", "User-Agent": "t3-voice"}  # Cloudflare blocks Python-urllib
     if ARBOR_KEY:
@@ -185,6 +183,12 @@ def google_pieces(text):
 
 def google(text):
     """Free Google Translate voice: the fallback when the ChatGPT voice fails."""
+    import concurrent.futures
+    import subprocess
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
     def fetch(piece):
         lang = "ru" if re.search(r"[а-яё]", piece, re.I) else "en"
         query = urllib.parse.urlencode({"ie": "UTF-8", "client": "tw-ob", "tl": lang, "q": piece})
@@ -212,6 +216,10 @@ def google(text):
 
 def request_repair(error, fallback, notes=None):
     """Start a T3 thread that repairs the ChatGPT voice, unless one was started recently."""
+    import http.client
+    import urllib.error
+    import urllib.request
+
     stamp = f"{OUT_DIR}/repair-requested"
     if os.path.exists(stamp) and time.time() - os.path.getmtime(stamp) < REPAIR_COOLDOWN:
         return
@@ -253,12 +261,47 @@ def stats_url():
     return config("stats-url")
 
 
-def kickoff_speak(url, body):
-    """Ask the server to start synthesizing in the background right away (returns on 202)."""
+def post_local_speak(query, payload_bytes):
+    """Fast loopback POST to local stats/collector.py (~1 ms) without SSL/urllib startup overhead."""
+    if os.environ.get("T3_VOICE_NO_LOCAL") == "1" or config("local-speak", "1") == "0":
+        return False
+    port = int(os.environ.get("T3_VOICE_STATS_PORT") or config("local-port", "8812"))
+    req = (
+        f"POST /speak?{query} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload_bytes)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode() + payload_bytes
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as sock:
+            sock.settimeout(1.5)
+            sock.sendall(req)
+            status_line = b""
+            while b"\r\n" not in status_line and len(status_line) < 256:
+                chunk = sock.recv(256)
+                if not chunk:
+                    break
+                status_line += chunk
+        parts = status_line.split(b"\r\n", 1)[0].split(b" ", 2)
+        return len(parts) >= 2 and parts[1].startswith(b"2")
+    except OSError:
+        return False
+
+
+def kickoff_speak(url, body, query="async=1"):
+    """Register the reply and start synthesis in the background (202); prefers local collector."""
+    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    if post_local_speak(query, payload):
+        return True
+    import http.client
+    import urllib.error
+    import urllib.request
+
     sep = "&" if "?" in url else "?"
     request = urllib.request.Request(
-        f"{url}{sep}async=1",
-        json.dumps(body).encode(),
+        f"{url}{sep}{query}",
+        payload,
         {"Content-Type": "application/json", "User-Agent": "t3-voice"},
     )
     try:
@@ -302,13 +345,19 @@ def script_json(value):
     )
 
 
-def log_reply(reply_id, args, engine, text, preloaded=True):
+def log_reply(reply_id, voice, autoplay, karaoke, engine, text, preloaded=True):
     """One line per voiced reply; the player's events join it by id in stats/report.py."""
+    if os.environ.get("CLAUDECODE"):
+        agent = "claude"
+    elif os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or os.environ.get("T3_ACP_MCP_NODE"):
+        agent = "antigravity"
+    else:
+        agent = "codex"
     record = {
-        "id": reply_id, "e": "made", "time": time.time(), "autoplay": args.autoplay, "preloaded": preloaded,
-        "voice": args.voice, "engine": engine, "text": text,
-        "agent": "claude" if os.environ.get("CLAUDECODE") else "codex",
-        "thread": os.environ.get("T3CODE_THREAD_ID"), "karaoke": args.karaoke,
+        "id": reply_id, "e": "made", "time": time.time(), "autoplay": autoplay, "preloaded": preloaded,
+        "voice": voice, "engine": engine, "text": text,
+        "agent": agent,
+        "thread": os.environ.get("T3CODE_THREAD_ID"), "karaoke": karaoke,
     }
     try:
         os.makedirs(os.path.dirname(STATS_FILE), exist_ok=True)
@@ -413,6 +462,8 @@ PLAYER = (
 
 
 def inline_html(md):
+    import html
+
     out = html.escape(md, quote=False)
     out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
     out = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", out)
@@ -435,6 +486,8 @@ def sentence_spans(md, spoken):
 
 def karaoke_body(md):
     """The reply's Markdown (paragraphs, headings, lists, code blocks) as HTML, and the sentences to read."""
+    import html
+
     spoken, out, lines, i = [], [], md.strip().splitlines(), 0
     item = re.compile(r"\s*(?:[-*+]|\d+\.)\s+(.*)")
     while i < len(lines):
@@ -468,6 +521,8 @@ def karaoke_body(md):
 
 def sentence_starts(spoken, audio):
     """Start second of each sentence: the time expected from its length, moved to the nearest pause in the audio."""
+    import subprocess
+
     log = subprocess.run(
         ["ffmpeg", "-hide_banner", "-i", "pipe:0", "-af", "silencedetect=noise=-38dB:d=0.18", "-f", "null", "-"],
         input=audio, capture_output=True,
@@ -506,18 +561,51 @@ KARAOKE = (
 )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--last", action="store_true", help="speak the previous reply of this session")
-    parser.add_argument("--preload", action="store_true", help="wait for audio synthesis to finish and embed it in the player")
-    parser.add_argument("--autoplay", action="store_true", help="start playing as soon as the reply appears (implies --preload)")
-    parser.add_argument("--karaoke", action="store_true", help="show the whole reply and highlight the sentence being read (implies --preload)")
-    parser.add_argument("--voice", default="sol", help="ChatGPT voice: arbor, sol, breeze, juniper, maple, vale, ... (default: sol)")
-    args = parser.parse_args()
+def parse_args(argv):
+    opts = {"last": False, "preload": False, "autoplay": False, "karaoke": False, "voice": "sol", "id": ""}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            print("usage: speak.py [--voice NAME] [--id ID] [--last] [--preload] [--autoplay] [--karaoke]")
+            sys.exit(0)
+        elif arg == "--last":
+            opts["last"] = True
+        elif arg == "--preload":
+            opts["preload"] = True
+        elif arg == "--autoplay":
+            opts["autoplay"] = True
+        elif arg == "--karaoke":
+            opts["karaoke"] = True
+        elif arg == "--voice" and i + 1 < len(argv):
+            i += 1
+            opts["voice"] = argv[i]
+        elif arg.startswith("--voice="):
+            opts["voice"] = arg.split("=", 1)[1]
+        elif arg == "--id" and i + 1 < len(argv):
+            i += 1
+            opts["id"] = argv[i]
+        elif arg.startswith("--id="):
+            opts["id"] = arg.split("=", 1)[1]
+        else:
+            sys.exit(f"t3-voice: unknown argument: {arg}")
+        i += 1
+    return opts
 
+
+def main():
     started = time.time()
-    reply = last_reply() if args.last else sys.stdin.read()
-    if args.karaoke:
+    opts = parse_args(sys.argv[1:])
+    voice = opts["voice"]
+    use_last = opts["last"]
+    autoplay = opts["autoplay"]
+    karaoke = opts["karaoke"]
+    given_id = opts["id"]
+    if given_id and not VALID_ID.fullmatch(given_id):
+        sys.exit("t3-voice: --id must be 8-64 chars of [A-Za-z0-9_-]")
+
+    reply = last_reply() if use_last else sys.stdin.read()
+    if karaoke:
         body, spoken = karaoke_body(reply)
         text = " ".join(spoken)
     else:
@@ -525,14 +613,16 @@ def main():
     if not text:
         sys.exit("nothing to speak")
 
-    reply_id = uuid.uuid4().hex[:12]
+    reply_id = given_id or os.urandom(6).hex()
     thread_id = re.sub(r"[^A-Za-z0-9_.:-]", "", os.environ.get("T3CODE_THREAD_ID") or "")[:128]
     lazy_url = speak_url()
-    preload = args.preload or args.autoplay or args.karaoke or not (ARBOR_KEY and lazy_url)
-    os.makedirs(OUT_DIR, exist_ok=True)
+    preload = opts["preload"] or autoplay or karaoke or not (ARBOR_KEY and lazy_url)
 
     if preload:
-        audio, engine = synthesize(text, args.voice, NOTES)
+        import glob
+
+        os.makedirs(OUT_DIR, exist_ok=True)
+        audio, engine = synthesize(text, voice, NOTES)
         for old in glob.glob(f"{OUT_DIR}/*.png"):
             if time.time() - os.path.getmtime(old) > 7 * 86400:
                 os.remove(old)
@@ -543,31 +633,54 @@ def main():
         NOTES.append(f"{engine}, {len(text)} chars, {len(audio) // 1024} KiB, synthesized in {time.time() - started:.1f}s")
     else:
         audio, engine, path = b"", "async", ""
-        sig = sign_request(reply_id, args.voice, text)
-        body = {"id": reply_id, "voice": args.voice, "text": text, "sig": sig}
+        sig = sign_request(reply_id, voice, text)
+        made_ms = int(time.time() * 1000)
+        body = {"id": reply_id, "voice": voice, "text": text, "sig": sig, "thread": thread_id, "made": made_ms}
         delegated = thread_id.startswith("thread:delegated-task:")
-        queued = False if delegated else kickoff_speak(lazy_url, body)
+        registered = kickoff_speak(lazy_url, body, query="register=1" if delegated else "async=1")
+        state = "registered (delegated)" if (delegated and registered) else ("queued" if registered else "on-demand")
+        elapsed = time.time() - started
+        NOTES.append(f"async ({voice}), {len(text)} chars, {state} in {elapsed:.2f}s")
+
+        if registered:
+            log_reply(reply_id, voice, autoplay, karaoke, engine, text, preloaded=False)
+            session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+            if session and not use_last:
+                os.makedirs(OUT_DIR, exist_ok=True)
+                with open(f"{OUT_DIR}/pending-{session}.md", "w") as f:
+                    f.write(reply)
+            if given_id:
+                print(f"t3-voice: {NOTES[-1]}")
+                return
+            sep = "&" if "?" in lazy_url else "?"
+            print(f'<script src="{lazy_url}{sep}player=1" data-id="{reply_id}"></script>')
+            notes = "\n".join(NOTES).replace("--", "—")
+            print(f"<!-- t3-voice: {notes} -->")
+            return
+
+        if given_id:
+            sys.exit(f"t3-voice: failed to register reply {reply_id} with collector")
+
         sep = "&" if "?" in lazy_url else "?"
         audio_url = f"{lazy_url}{sep}id={reply_id}&s={sign_audio(reply_id)}"
-        ondemand = script_json({"u": lazy_url, "g": audio_url, "q": int(queued), "b": body})
-        state = "on-demand (delegated)" if delegated else ("queued" if queued else "on-demand")
-        NOTES.append(f"async ({args.voice}), {len(text)} chars, {state} in {time.time() - started:.1f}s")
+        ondemand = script_json({"u": lazy_url, "g": audio_url, "q": 0, "b": {"id": reply_id, "voice": voice, "text": text, "sig": sig}})
 
-    player = PLAYER.replace("__AUTOPLAY__", str(int(args.autoplay)))
+    player = PLAYER.replace("__AUTOPLAY__", str(int(autoplay)))
     player = player.replace("__ID__", reply_id).replace("__THREAD__", thread_id)
     player = player.replace("__STATS__", stats_url()).replace("__ONDEMAND__", ondemand)
-    if args.karaoke:
+    if karaoke:
         times = json.dumps(sentence_starts(spoken, audio))
         player = KARAOKE.replace("__BODY__", body).replace("__PLAYER__", player).replace("__TIMES__", times)
-    log_reply(reply_id, args, engine, text, preloaded=preload)
+    log_reply(reply_id, voice, autoplay, karaoke, engine, text, preloaded=preload)
     # Agents tended to write the final message anew after voicing it, sometimes in another language.
-    if args.karaoke:
+    if karaoke:
         NOTES.append("the reply is in the player; send one short line as the final message.")
-    elif not args.last:
+    elif not use_last:
         NOTES.append(f"send exactly this as the final message, same words and language:\n{reply.strip()}")
         # hooks/voice-reply-match.py compares the final message of this Claude Code session with it.
         session = os.environ.get("CLAUDE_CODE_SESSION_ID")
         if session:
+            os.makedirs(OUT_DIR, exist_ok=True)
             with open(f"{OUT_DIR}/pending-{session}.md", "w") as f:
                 f.write(reply)
     # Codex hands stderr to the agent mixed into stdout, and the agent passes all of it to html_render,

@@ -11,17 +11,29 @@ Paths, URLs and code blocks are not read aloud, so write files as named links:
 `[SKILL.md](/abs/path/SKILL.md)`.
 
 1. Write the reply as usual.
-2. Pipe the exact text into the script:
+2. When an on-demand `/speak` endpoint is configured (default lazy mode, no
+   `--preload`/`--autoplay`/`--karaoke`), pick a fresh unique id (8–32 chars of
+   `[A-Za-z0-9_-]`) and issue **two tool calls in parallel in the same turn**:
 
-   ```bash
-   ~/.agents/skills/t3-voice/speak.py --voice <voice> [--preload | --autoplay] <<'EOF'
-   <the reply, verbatim>
-   EOF
-   ```
+   - Pipe the exact text into the script with `--id <id>`:
 
-3. Call `html_render` with `html` = the script's stdout, `title` = `🔊`,
-   `height` = `80`. Skip `html_preview`.
-4. Send the same text as your final reply. The player sits above it.
+     ```bash
+     ~/.agents/skills/t3-voice/speak.py --voice <voice> --id <id> <<'EOF'
+     <the reply, verbatim>
+     EOF
+     ```
+
+   - Call `html_render` with `title` = `🔊`, `height` = `80` (skip
+     `html_preview`), and:
+
+     ```html
+     <script src="<speak-url>?player=1" data-id="<id>"></script>
+     ```
+
+   Alternatively (or when using `--preload`, `--autoplay`, `--karaoke`, or no
+   `/speak` endpoint), omit `--id` and pass the script's stdout as `html` to
+   `html_render`.
+3. Send the same text as your final reply. The player sits above it.
 
 By default (no `--preload`, no `--autoplay`), the script starts synthesis on the
 server in the background and returns immediately so you do not block the final

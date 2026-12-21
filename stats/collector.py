@@ -31,7 +31,9 @@ from speak import ARBOR_KEY, OUT_DIR, sign_audio, sign_request, synthesize  # no
 STATS_FILE = os.path.expanduser("~/.local/share/t3-voice/events.jsonl")
 CACHE_DIR = os.path.join(OUT_DIR, "ondemand")
 CACHE_TTL = 7 * 86400
+META_TTL = 180 * 86400
 MAX_SPEAK_BYTES = 262_144
+VALID_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 EVENTS = {"shown", "play", "pause", "ended", "leave", "blocked", "rate"}
 PLAY_EVENTS = {"play", "pause", "ended", "leave"}
 FIELDS = {"id", "e", "at", "d", "rate", "dev", "by", "fresh", "thread"}
@@ -40,10 +42,109 @@ _log_lock = threading.Lock()
 _synth_guard = threading.Lock()
 _active_jobs = {}
 _reply_ckey = {}
+_reply_meta = {}
 _reply_thread = {}
 _thread_last_play = {}
 _reply_at = {}
 _last_rate = 1
+
+PLAYER_JS = (
+    '(()=>{'
+    'const sc=document.currentScript,I=(sc&&sc.dataset&&sc.dataset.id)||"";'
+    'const speakBase=(sc&&sc.src?sc.src.split("?")[0]:"");'
+    'if(!I||!speakBase)return;'
+    'const statsUrl=speakBase.replace(/\\/speak$/,"/stats");'
+    'const css="#p{display:flex;align-items:center;gap:10px;height:44px;padding-right:44px;font:13px var(--font-sans)}"'
+    '+"#p button{position:relative;overflow:hidden;flex:none;display:inline-flex;align-items:center;gap:6px;height:32px;"'
+    '+"border:1px solid var(--border);border-radius:16px;background:var(--secondary);color:var(--secondary-foreground);"'
+    '+"font:inherit;cursor:pointer;padding:0 12px}#p button:disabled{cursor:wait}#r{min-width:52px;justify-content:center}"'
+    '+"#g.ld::before{content:\\"\\";position:absolute;inset:0;width:0%;background:color-mix(in srgb,var(--primary) 18%,transparent);"'
+    '+"animation:ld var(--d,20s) cubic-bezier(.15,.75,.3,1) var(--o,0s) forwards;pointer-events:none}#g>*{position:relative}"'
+    '+"@keyframes ld{from{width:0%}to{width:92%}}"'
+    '+"#s{flex:1;min-width:40px;accent-color:var(--primary)}#t{flex:none;color:var(--muted-foreground);font-variant-numeric:tabular-nums}"'
+    '+"#p.c #s,#p.c #r{display:none}"'
+    '+".sp{width:12px;height:12px;border:1.5px solid currentColor;border-top-color:transparent;border-radius:50%;animation:sp 2.6s linear infinite}"'
+    '+"@keyframes sp{to{transform:rotate(360deg)}}";'
+    'const st=document.createElement("style");st.textContent=css;'
+    'const p=document.createElement("div");p.id="p";p.className="c";'
+    'p.innerHTML="<button id=g>▶&#xFE0E;</button><input id=s type=range min=0 max=1 step=any value=0><span id=t></span><button id=r>1×</button>";'
+    'const a=document.createElement("audio");a.id="a";a.preload="metadata";'
+    'const par=(sc&&sc.parentNode)||document.body;par.insertBefore(st,sc);par.insertBefore(p,sc);par.insertBefore(a,sc);'
+    'const g=p.querySelector("#g"),s=p.querySelector("#s"),t=p.querySelector("#t"),r=p.querySelector("#r");'
+    'const RU=/^ru\\b/i.test((navigator.languages&&navigator.languages[0])||navigator.language||"");'
+    'const W=RU?{p:"Прослушать",r:"Продолжить",l:"Озвучиваю…",d:"Загружаю…",e:"Повторить"}:{p:"Listen",r:"Resume",l:"Generating…",d:"Loading…",e:"Retry"};'
+    'const SIL="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";'
+    'let ready=false,inflight=null,want=false,needSynth=false,srvReady=false,statsDone=false,known=false,shownSent=false;'
+    'let audioSig="",H="",M0=Date.now(),F=true,est=20,tm=0,bt=0,wt=0,synthAt=0,k=0,pos=0,U="user";'
+    'const R=[1,1.25,1.5,1.75,2],f=x=>(x/60|0)+":"+String(x%60|0).padStart(2,"0");'
+    'const rate=()=>{a.defaultPlaybackRate=a.playbackRate=R[k];r.textContent=R[k]+"×"};rate();'
+    'const idle=()=>{g.disabled=false;g.innerHTML="<span>▶&#xFE0E; "+(pos?W.r+" · "+f(pos):W.p)+"</span>"};idle();'
+    'const L=(e,x)=>{try{navigator.sendBeacon(statsUrl,JSON.stringify({id:I,e,at:Math.round(a.currentTime*10)/10,'
+    'd:Math.round((a.duration||0)*10)/10,rate:R[k],dev:/Mobi|Android/i.test(navigator.userAgent)?"phone":"desktop",'
+    '...(H?{thread:H}:{}),...x}))}catch(_){}};'
+    'r.onclick=()=>{k=(k+1)%R.length;rate();L("rate")};'
+    'const go=()=>{if(pos&&a.readyState){a.currentTime=pos;pos=0}};'
+    'const endWait=()=>{clearTimeout(bt);bt=0;clearTimeout(wt);wt=0;clearInterval(tm);tm=0;'
+    'g.className="";g.style.removeProperty("--o");g.style.removeProperty("--d")};'
+    'const showBar=(t0,rst)=>{if(g.className==="ld"&&!rst)return;'
+    'const el=Math.max(0,(Date.now()-t0)/1000);'
+    'if(rst&&g.className==="ld"){g.className="";void g.offsetWidth}'
+    'g.style.setProperty("--d",est+"s");g.style.setProperty("--o",(-el).toFixed(2)+"s");g.className="ld"};'
+    'const startWait=(t0,dl)=>{clearTimeout(bt);bt=0;clearTimeout(wt);wt=0;clearInterval(tm);tm=0;g.disabled=true;'
+    'if(dl){const sw=g.className==="ld",d=()=>{if(want&&!ready){g.innerHTML="<span class=sp></span><span>"+W.d+"</span>";t.textContent=""}};'
+    'g.className="";sw?d():wt=setTimeout(d,120);return}'
+    'showBar(t0,true);g.innerHTML="<span class=sp></span><span>"+W.l+"</span>";'
+    'const tick=()=>{t.textContent=f(Math.max(0,(Date.now()-synthAt)/1000))};tick();tm=setInterval(tick,1000)};'
+    'const playReady=()=>{const run=()=>{rate();'
+    'if(pos&&!a.readyState)return new Promise(res=>a.addEventListener("loadedmetadata",res,{once:true})).then(()=>{go();return a.play().catch(idle)});'
+    'go();return a.play().catch(idle)};'
+    'return statsDone||!p.className?run():Promise.race([statsP,new Promise(res=>setTimeout(res,800))]).then(run)};'
+    'const getAudio=()=>fetch(speakBase+"?id="+encodeURIComponent(I)+"&s="+encodeURIComponent(audioSig)).then(x=>{if(x.ok)return x.blob();if(x.status===404)return null;throw 0});'
+    'const loadAudio=(t0,synth)=>{if(ready||!audioSig)return;if(inflight){if(synth)needSynth=true;return inflight}'
+    'if(t0&&!synthAt)synthAt=t0;needSynth=!!synth;'
+    'if(!want&&t0){clearTimeout(bt);bt=setTimeout(()=>{if(!ready&&inflight&&!srvReady)showBar(synthAt)},150)}'
+    'inflight=getAudio().then(b=>{if(b)return b;if(!needSynth&&!want)return null;'
+    'if(!synthAt)synthAt=Date.now();if(want)startWait(synthAt,false);else showBar(synthAt);'
+    'return fetch(speakBase+"?ensure=1",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:I,s:audioSig})})'
+    '.then(x=>{if(!x.ok)throw 0;return getAudio().then(b2=>{if(!b2)throw 0;return b2})})})'
+    '.then(b=>{inflight=null;endWait();if(!b){idle();return}a.src=URL.createObjectURL(b);ready=true;rate();'
+    'if(want){want=false;g.disabled=false;return playReady()}idle()})'
+    '.catch(()=>{inflight=null;endWait();if(want){want=false;t.textContent="";g.disabled=false;g.textContent="▶\\uFE0E "+W.e}});'
+    'return inflight};'
+    'const fetchStats=(n)=>fetch(statsUrl+"?id="+encodeURIComponent(I)).then(x=>x.json()).then(x=>{'
+    'if(!x.known&&n<12){return new Promise(res=>setTimeout(res,Math.min(1000,250+n*120))).then(()=>fetchStats(n+1))}'
+    'statsDone=true;known=!!x.known;srvReady=!!x.ready;'
+    'if(x.s)audioSig=x.s;if(x.thread)H=x.thread;'
+    'if(x.made){M0=x.made;F=Date.now()-M0<12e4}'
+    'if(x.chars)est=Math.min(90,Math.round(16+x.chars/75));'
+    'k=Math.max(0,R.indexOf(x.rate));rate();'
+    'if(x.at>1&&p.className){pos=x.at;if(!want)idle();if(ready)go()}'
+    'if(known&&!shownSent){shownSent=true;L("shown",{fresh:F})}'
+    'if(!ready&&known&&audioSig){'
+    'if(x.ready){if(want&&g.className==="ld")startWait(0,true);if(want||x.at>1||Date.now()-M0<18e5)loadAudio(0,false)}'
+    'else if(typeof x.synth_ago==="number"){const t0=Date.now()-x.synth_ago*1000,dr=!synthAt||Math.abs(t0-synthAt)>1500;'
+    'if(dr)synthAt=t0;if(want){if(dr||g.className!=="ld")startWait(synthAt,false);loadAudio(synthAt,true)}'
+    'else{if(dr&&g.className==="ld")showBar(synthAt,true);loadAudio(synthAt,false)}}'
+    'else if(want){if(!synthAt)synthAt=Date.now();startWait(synthAt,false);loadAudio(synthAt,true)}'
+    'else if(F&&x.queued){synthAt=Math.min(Date.now(),M0);loadAudio(synthAt,false)}}'
+    'else if(!known&&want){endWait();want=false;t.textContent="";g.disabled=false;g.textContent="▶\\uFE0E "+W.e}'
+    '}).catch(()=>{statsDone=true;if(want){endWait();want=false;t.textContent="";g.disabled=false;g.textContent="▶\\uFE0E "+W.e}});'
+    'let statsP=fetchStats(0);'
+    'const playClick=()=>{if(ready)return a.paused?playReady():a.pause();if(want)return;want=true;'
+    'a.src=SIL;a.play().then(()=>{if(!ready)a.pause()}).catch(()=>{});'
+    'if(!statsDone){synthAt=synthAt||Date.now();startWait(synthAt,false);return}'
+    'if(!known||!audioSig){statsDone=false;synthAt=Date.now();startWait(synthAt,false);statsP=fetchStats(0);return}'
+    'const dl=srvReady,t0=synthAt||(F?Math.min(Date.now(),M0):Date.now());'
+    'if(!dl)synthAt=t0;startWait(t0,dl);loadAudio(dl?0:t0,true)};'
+    'g.onclick=playClick;'
+    'a.onplay=()=>{if(!ready)return;L("play",{by:U});U="user";p.className="";g.textContent="❚❚"};'
+    'a.onpause=()=>{if(!ready)return;L("pause");g.textContent="▶\\uFE0E"};addEventListener("pagehide",()=>!ready||a.paused||L("leave"));'
+    'a.onloadedmetadata=a.ontimeupdate=()=>{if(!ready)return;go();s.max=a.duration||1;s.value=a.currentTime;'
+    't.textContent=p.className?f(a.duration||0):f(a.currentTime)+" / "+f(a.duration||0)};s.oninput=()=>{if(ready)a.currentTime=+s.value};'
+    'const M=navigator.mediaSession;if(M){M.setActionHandler("play",playClick);M.setActionHandler("pause",()=>ready&&a.pause());'
+    'M.setActionHandler("stop",()=>{if(!ready)return;a.pause();a.currentTime=0})}a.onended=()=>{if(!ready)return;L("ended");a.currentTime=0;a.pause()};'
+    '})();'
+).encode()
 
 
 def update_state(event):
@@ -88,13 +189,52 @@ def append_event(event):
 
 
 def prune_cache():
-    cutoff = time.time() - CACHE_TTL
+    now = time.time()
+    cutoff = now - CACHE_TTL
     for old in glob.glob(os.path.join(CACHE_DIR, "*.mp3")):
         try:
             if os.path.getmtime(old) < cutoff:
                 os.remove(old)
         except OSError:
             pass
+    meta_cutoff = now - META_TTL
+    for old in glob.glob(os.path.join(CACHE_DIR, "*.json")):
+        try:
+            if os.path.getmtime(old) < meta_cutoff:
+                os.remove(old)
+        except OSError:
+            pass
+
+
+def meta_path(reply_id):
+    return os.path.join(CACHE_DIR, f"{reply_id}.json")
+
+
+def save_meta(reply_id, meta):
+    write_cache_file(meta_path(reply_id), json.dumps(meta, ensure_ascii=False).encode())
+    with _synth_guard:
+        if len(_reply_meta) > 2048:
+            _reply_meta.clear()
+        _reply_meta[reply_id] = meta
+
+
+def load_meta(reply_id):
+    with _synth_guard:
+        cached = _reply_meta.get(reply_id)
+    if cached is not None:
+        return cached
+    try:
+        with open(meta_path(reply_id)) as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    with _synth_guard:
+        if len(_reply_meta) > 2048:
+            _reply_meta.clear()
+        _reply_meta[reply_id] = meta
+    return meta
 
 
 def write_cache_file(path, audio):
@@ -242,26 +382,50 @@ class Handler(BaseHTTPRequestHandler):
                 "rate": _last_rate,
                 "ready": False,
                 "synth_ago": None,
+                "known": False,
             }
-        if re.fullmatch(r"[0-9a-f]{12}", reply_id):
-            if os.path.exists(os.path.join(CACHE_DIR, f"{reply_id}.mp3")):
-                state["ready"] = True
-            else:
+        if VALID_ID.fullmatch(reply_id):
+            ready = os.path.exists(os.path.join(CACHE_DIR, f"{reply_id}.mp3"))
+            state["ready"] = ready
+            started = None
+            if not ready:
                 with _synth_guard:
                     ckey = _reply_ckey.get(reply_id)
                     job = _active_jobs.get(ckey) if ckey else None
                     started = job["started"] if job else None
                 if started:
                     state["synth_ago"] = round(max(0.0, time.time() - started), 1)
+            meta = load_meta(reply_id)
+            known = ready or (started is not None) or (meta is not None)
+            state["known"] = known
+            if meta:
+                if meta.get("chars"):
+                    state["chars"] = meta["chars"]
+                if meta.get("made"):
+                    state["made"] = meta["made"]
+                if "queued" in meta:
+                    state["queued"] = bool(meta["queued"])
+                if meta.get("thread"):
+                    state["thread"] = meta["thread"]
+            if known and ARBOR_KEY:
+                state["s"] = sign_audio(reply_id, ARBOR_KEY)
         self.send_json(200, state)
 
     def handle_speak_get(self, params):
+        if params.get("player"):
+            self.send_bytes(
+                200,
+                PLAYER_JS,
+                "application/javascript; charset=utf-8",
+                {"Cache-Control": "public, max-age=3600"},
+            )
+            return
         if not ARBOR_KEY:
             self.send_json(503, {"error": "on-demand synthesis is not configured"})
             return
         reply_id = params.get("id", [""])[0]
         sig = params.get("s", [""])[0]
-        if not re.fullmatch(r"[0-9a-f]{12}", reply_id) or not sig:
+        if not VALID_ID.fullmatch(reply_id) or not sig:
             self.send_json(400, {"error": "missing or invalid fields"})
             return
         expected = sign_audio(reply_id, ARBOR_KEY)
@@ -304,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
             if (
                 isinstance(event, dict)
                 and event.get("e") in EVENTS
-                and re.fullmatch(r"[0-9a-f]{12}", str(event.get("id")))
+                and VALID_ID.fullmatch(str(event.get("id") or ""))
             ):
                 event = {k: v for k, v in event.items() if k in FIELDS}
                 if "thread" in event and not (
@@ -333,12 +497,37 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json(400, {"error": "invalid json"})
             return
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         reply_id = str(data.get("id") or "") if isinstance(data, dict) else ""
+        audio_sig = str(data.get("s") or "") if isinstance(data, dict) else ""
+        if audio_sig and not data.get("text") and params.get("ensure") == ["1"]:
+            if not VALID_ID.fullmatch(reply_id):
+                self.send_json(400, {"error": "missing or invalid fields"})
+                return
+            expected = sign_audio(reply_id, ARBOR_KEY)
+            if not hmac.compare_digest(expected, audio_sig):
+                self.send_json(403, {"error": "invalid signature"})
+                return
+            meta = load_meta(reply_id)
+            if not meta or not meta.get("voice") or not meta.get("text"):
+                self.send_json(404, {"error": "unknown reply id"})
+                return
+            voice, text = str(meta["voice"]), str(meta["text"])
+            ready, job = ensure_job(reply_id, voice, text)
+            if job is not None:
+                job["done"].wait(timeout=610)
+            cache_path = os.path.join(CACHE_DIR, f"{reply_id}.mp3")
+            if not os.path.exists(cache_path):
+                self.send_json(502, {"error": (job or {}).get("error") or "synthesis failed"})
+                return
+            self.send_json(200, {"ready": True})
+            return
+
         voice = str(data.get("voice") or "") if isinstance(data, dict) else ""
         text = str(data.get("text") or "") if isinstance(data, dict) else ""
         sig = str(data.get("sig") or "") if isinstance(data, dict) else ""
         if (
-            not re.fullmatch(r"[0-9a-f]{12}", reply_id)
+            not VALID_ID.fullmatch(reply_id)
             or not re.fullmatch(r"[a-z0-9_-]{1,32}", voice)
             or not text.strip()
             or not sig
@@ -349,7 +538,28 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(expected, sig):
             self.send_json(403, {"error": "invalid signature"})
             return
-        params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        thread_id = str(data.get("thread") or "")
+        if thread_id and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", thread_id):
+            thread_id = ""
+        made_ms = data.get("made")
+        if not isinstance(made_ms, (int, float)) or made_ms <= 0:
+            made_ms = int(time.time() * 1000)
+        register_only = params.get("register") == ["1"]
+        save_meta(reply_id, {
+            "voice": voice,
+            "text": text,
+            "chars": len(text),
+            "thread": thread_id,
+            "made": int(made_ms),
+            "queued": not register_only,
+        })
+        if thread_id:
+            with _log_lock:
+                _reply_thread[reply_id] = thread_id
+        if register_only:
+            ready = os.path.exists(os.path.join(CACHE_DIR, f"{reply_id}.mp3"))
+            self.send_json(202, {"queued": False, "ready": ready, "registered": True, "id": reply_id})
+            return
         ready, job = ensure_job(reply_id, voice, text)
         if params.get("async") == ["1"]:
             self.send_json(202, {"queued": not ready, "ready": ready, "id": reply_id})
